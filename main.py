@@ -1,0 +1,395 @@
+import argparse
+import torch
+import numpy as np
+import matplotlib.pyplot as plt
+from typing import Dict, List
+import json
+import os
+from datetime import datetime
+
+from src.utils.data_loader import SocialNetworkDataGenerator, DataPreprocessor
+from src.utils.trainer import NormalizationComparator
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description='GCN-based Social Network User Behavior Prediction'
+    )
+    
+    parser.add_argument(
+        '--num_users',
+        type=int,
+        default=500,
+        help='Number of users in the social network (default: 500)'
+    )
+    parser.add_argument(
+        '--num_items',
+        type=int,
+        default=100,
+        help='Number of items for users to click (default: 100)'
+    )
+    parser.add_argument(
+        '--avg_degree',
+        type=int,
+        default=5,
+        help='Average degree of the social graph (default: 5)'
+    )
+    parser.add_argument(
+        '--num_time_steps',
+        type=int,
+        default=10,
+        help='Number of time steps for click sequences (default: 10)'
+    )
+    parser.add_argument(
+        '--hidden_dims',
+        type=int,
+        nargs='+',
+        default=[128, 64],
+        help='Hidden dimensions of GCN layers (default: 128 64)'
+    )
+    parser.add_argument(
+        '--dropout',
+        type=float,
+        default=0.5,
+        help='Dropout rate (default: 0.5)'
+    )
+    parser.add_argument(
+        '--learning_rate',
+        type=float,
+        default=0.01,
+        help='Learning rate (default: 0.01)'
+    )
+    parser.add_argument(
+        '--weight_decay',
+        type=float,
+        default=5e-4,
+        help='Weight decay (default: 5e-4)'
+    )
+    parser.add_argument(
+        '--epochs',
+        type=int,
+        default=100,
+        help='Number of training epochs (default: 100)'
+    )
+    parser.add_argument(
+        '--normalizations',
+        type=str,
+        nargs='+',
+        default=['symmetric', 'row', 'column', 'mean', 'sum'],
+        help='Normalization methods to compare (default: symmetric row column mean sum)'
+    )
+    parser.add_argument(
+        '--seed',
+        type=int,
+        default=42,
+        help='Random seed (default: 42)'
+    )
+    parser.add_argument(
+        '--no_cuda',
+        action='store_true',
+        default=False,
+        help='Disable CUDA training'
+    )
+    parser.add_argument(
+        '--output_dir',
+        type=str,
+        default='./results',
+        help='Output directory for results (default: ./results)'
+    )
+    parser.add_argument(
+        '--verbose',
+        action='store_true',
+        default=True,
+        help='Print verbose output'
+    )
+    
+    return parser.parse_args()
+
+
+def set_seed(seed: int):
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+
+
+def save_results(results: Dict, output_dir: str, timestamp: str):
+    os.makedirs(output_dir, exist_ok=True)
+    
+    summary_file = os.path.join(output_dir, f'results_summary_{timestamp}.json')
+    
+    serializable_results = {}
+    for norm, result in results.items():
+        serializable_results[norm] = {
+            'summary': {k: float(v) if isinstance(v, (int, float, np.integer, np.floating)) else v 
+                       for k, v in result['summary'].items()},
+            'history': {
+                key: [float(x) if isinstance(x, (int, float, np.integer, np.floating)) else x 
+                      for x in val] if isinstance(val, list) else val
+                for key, val in result['history'].items()
+            }
+        }
+    
+    with open(summary_file, 'w', encoding='utf-8') as f:
+        json.dump(serializable_results, f, indent=2, ensure_ascii=False)
+    
+    return summary_file
+
+
+def plot_comparison(results: Dict, output_dir: str, timestamp: str):
+    os.makedirs(output_dir, exist_ok=True)
+    
+    normalizations = list(results.keys())
+    
+    test_accs = [results[norm]['summary']['test_acc'] for norm in normalizations]
+    test_f1s = [results[norm]['summary']['test_f1'] for norm in normalizations]
+    avg_epoch_times = [results[norm]['summary']['avg_epoch_time'] for norm in normalizations]
+    
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    
+    ax1 = axes[0]
+    colors = plt.cm.tab10(np.linspace(0, 1, len(normalizations)))
+    bars1 = ax1.bar(normalizations, test_accs, color=colors, alpha=0.7)
+    ax1.set_xlabel('Normalization Methods', fontsize=12)
+    ax1.set_ylabel('Test Accuracy', fontsize=12)
+    ax1.set_title('Test Accuracy Comparison', fontsize=14, fontweight='bold')
+    ax1.set_ylim([0, 1.0])
+    plt.setp(ax1.get_xticklabels(), rotation=45, ha='right')
+    
+    for bar, acc in zip(bars1, test_accs):
+        height = bar.get_height()
+        ax1.text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                f'{acc:.4f}', ha='center', va='bottom', fontsize=10)
+    
+    ax2 = axes[1]
+    bars2 = ax2.bar(normalizations, test_f1s, color=colors, alpha=0.7)
+    ax2.set_xlabel('Normalization Methods', fontsize=12)
+    ax2.set_ylabel('Test F1 Score', fontsize=12)
+    ax2.set_title('Test F1 Score Comparison', fontsize=14, fontweight='bold')
+    ax2.set_ylim([0, 1.0])
+    plt.setp(ax2.get_xticklabels(), rotation=45, ha='right')
+    
+    for bar, f1 in zip(bars2, test_f1s):
+        height = bar.get_height()
+        ax2.text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                f'{f1:.4f}', ha='center', va='bottom', fontsize=10)
+    
+    ax3 = axes[2]
+    bars3 = ax3.bar(normalizations, avg_epoch_times, color=colors, alpha=0.7)
+    ax3.set_xlabel('Normalization Methods', fontsize=12)
+    ax3.set_ylabel('Average Epoch Time (seconds)', fontsize=12)
+    ax3.set_title('Training Efficiency Comparison', fontsize=14, fontweight='bold')
+    plt.setp(ax3.get_xticklabels(), rotation=45, ha='right')
+    
+    for bar, time_val in zip(bars3, avg_epoch_times):
+        height = bar.get_height()
+        ax3.text(bar.get_x() + bar.get_width()/2., height + 0.001,
+                f'{time_val:.3f}s', ha='center', va='bottom', fontsize=10)
+    
+    plt.tight_layout()
+    comparison_plot_path = os.path.join(output_dir, f'comparison_{timestamp}.png')
+    plt.savefig(comparison_plot_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    fig2, axes2 = plt.subplots(2, 2, figsize=(14, 10))
+    
+    ax_acc = axes2[0, 0]
+    ax_loss = axes2[0, 1]
+    ax_f1 = axes2[1, 0]
+    ax_time = axes2[1, 1]
+    
+    for i, norm in enumerate(normalizations):
+        history = results[norm]['history']
+        epochs = range(1, len(history['train_acc']) + 1)
+        
+        ax_acc.plot(epochs, history['val_acc'], label=f'{norm} (val)', 
+                   color=colors[i], linestyle='-', linewidth=2)
+        ax_acc.plot(epochs, history['train_acc'], color=colors[i], 
+                   linestyle='--', linewidth=1, alpha=0.5)
+        
+        ax_loss.plot(epochs, history['val_loss'], label=f'{norm} (val)',
+                    color=colors[i], linestyle='-', linewidth=2)
+        ax_loss.plot(epochs, history['train_loss'], color=colors[i],
+                    linestyle='--', linewidth=1, alpha=0.5)
+        
+        ax_f1.plot(epochs, history['val_f1'], label=f'{norm} (val)',
+                  color=colors[i], linestyle='-', linewidth=2)
+        ax_f1.plot(epochs, history['train_f1'], color=colors[i],
+                  linestyle='--', linewidth=1, alpha=0.5)
+    
+    ax_acc.set_xlabel('Epoch', fontsize=11)
+    ax_acc.set_ylabel('Accuracy', fontsize=11)
+    ax_acc.set_title('Accuracy Curves', fontsize=13, fontweight='bold')
+    ax_acc.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=9)
+    ax_acc.grid(True, alpha=0.3)
+    
+    ax_loss.set_xlabel('Epoch', fontsize=11)
+    ax_loss.set_ylabel('Loss', fontsize=11)
+    ax_loss.set_title('Loss Curves', fontsize=13, fontweight='bold')
+    ax_loss.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=9)
+    ax_loss.grid(True, alpha=0.3)
+    
+    ax_f1.set_xlabel('Epoch', fontsize=11)
+    ax_f1.set_ylabel('F1 Score', fontsize=11)
+    ax_f1.set_title('F1 Score Curves', fontsize=13, fontweight='bold')
+    ax_f1.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=9)
+    ax_f1.grid(True, alpha=0.3)
+    
+    ax_time.axis('off')
+    ax_time.text(0.1, 0.9, 'Training Curves Legend:', fontsize=12, fontweight='bold')
+    ax_time.text(0.1, 0.8, 'Solid line: Validation', fontsize=11)
+    ax_time.text(0.1, 0.7, 'Dashed line: Training', fontsize=11)
+    
+    plt.tight_layout()
+    curves_plot_path = os.path.join(output_dir, f'training_curves_{timestamp}.png')
+    plt.savefig(curves_plot_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    
+    return comparison_plot_path, curves_plot_path
+
+
+def print_comparison_summary(results: Dict):
+    print("\n" + "="*70)
+    print("COMPARISON SUMMARY")
+    print("="*70)
+    
+    normalizations = list(results.keys())
+    
+    print(f"\n{'Normalization':<12} {'Test Acc':<10} {'Test F1':<10} {'Val Acc':<10} {'Time/Epoch':<12} {'Epochs':<8}")
+    print("-"*70)
+    
+    for norm in normalizations:
+        summary = results[norm]['summary']
+        print(f"{norm:<12} {summary['test_acc']:<10.4f} {summary['test_f1']:<10.4f} "
+              f"{summary['best_val_acc']:<10.4f} {summary['avg_epoch_time']:<12.3f}s "
+              f"{summary['total_epochs']:<8}")
+    
+    message_stats = {}
+    for norm in normalizations:
+        history = results[norm]['history']
+        msg_stats = history.get('message_stats', [])
+        if msg_stats and len(msg_stats) > 0:
+            last_stats = msg_stats[-1]
+            if norm in last_stats:
+                message_stats[norm] = last_stats[norm]
+    
+    if message_stats:
+        print("\n" + "="*70)
+        print("MESSAGE PASSING STATISTICS (per normalization)")
+        print("="*70)
+        
+        print(f"\n{'Normalization':<12} {'Norm Mean':<12} {'Norm Std':<12} {'Msg Mean':<12} {'Msg Std':<12} {'Avg Degree':<12}")
+        print("-"*80)
+        
+        for norm, stats in message_stats.items():
+            print(f"{norm:<12} {stats.get('norm_mean', 0):<12.4f} {stats.get('norm_std', 0):<12.4f} "
+                  f"{stats.get('message_mean', 0):<12.4f} {stats.get('message_std', 0):<12.4f} "
+                  f"{stats.get('avg_degree', 0):<12.2f}")
+    
+    best_acc_norm = max(normalizations, key=lambda n: results[n]['summary']['test_acc'])
+    best_f1_norm = max(normalizations, key=lambda n: results[n]['summary']['test_f1'])
+    fastest_norm = min(normalizations, key=lambda n: results[n]['summary']['avg_epoch_time'])
+    
+    print("\n" + "="*70)
+    print("RECOMMENDATIONS")
+    print("="*70)
+    print(f"Best for Accuracy:  {best_acc_norm} ({results[best_acc_norm]['summary']['test_acc']:.4f})")
+    print(f"Best for F1 Score:  {best_f1_norm} ({results[best_f1_norm]['summary']['test_f1']:.4f})")
+    print(f"Fastest Training:   {fastest_norm} ({results[fastest_norm]['summary']['avg_epoch_time']:.3f}s/epoch)")
+
+
+def main():
+    args = parse_args()
+    set_seed(args.seed)
+    
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    
+    device = torch.device('cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu')
+    
+    if args.verbose:
+        print("="*70)
+        print("GCN-based Social Network User Behavior Prediction")
+        print("="*70)
+        print(f"\nConfiguration:")
+        print(f"  Device:         {device}")
+        print(f"  Num Users:      {args.num_users}")
+        print(f"  Num Items:      {args.num_items}")
+        print(f"  Avg Degree:     {args.avg_degree}")
+        print(f"  Time Steps:     {args.num_time_steps}")
+        print(f"  Hidden Dims:    {args.hidden_dims}")
+        print(f"  Dropout:        {args.dropout}")
+        print(f"  Learning Rate:  {args.learning_rate}")
+        print(f"  Weight Decay:   {args.weight_decay}")
+        print(f"  Epochs:         {args.epochs}")
+        print(f"  Normalizations: {args.normalizations}")
+        print(f"  Output Dir:     {args.output_dir}")
+    
+    print("\nGenerating social network data...")
+    generator = SocialNetworkDataGenerator(
+        num_users=args.num_users,
+        num_items=args.num_items,
+        avg_degree=args.avg_degree,
+        num_time_steps=args.num_time_steps,
+        random_seed=args.seed
+    )
+    dataset = generator.generate_dataset()
+    
+    print(f"  - Generated graph with {dataset['num_users']} users and {dataset['edge_index'].shape[1]} edges")
+    print(f"  - Average degree: {dataset['edge_index'].shape[1] / dataset['num_users']:.2f}")
+    
+    time_step = 0
+    data = DataPreprocessor.prepare_graph_data(dataset, time_step)
+    
+    train_indices, val_indices, test_indices = DataPreprocessor.split_users(args.num_users)
+    train_mask, val_mask, test_mask = DataPreprocessor.create_masks(
+        args.num_users, train_indices, val_indices, test_indices
+    )
+    
+    print(f"  - Train users: {train_mask.sum().item()}, Val users: {val_mask.sum().item()}, Test users: {test_mask.sum().item()}")
+    
+    in_channels = data.x.shape[1]
+    out_channels = args.num_items
+    
+    print(f"\nFeature dimensions: {in_channels}")
+    print(f"Number of items (classes): {out_channels}")
+    
+    comparator = NormalizationComparator(normalizations=args.normalizations)
+    
+    results = comparator.run_comparison(
+        data=data,
+        train_mask=train_mask,
+        val_mask=val_mask,
+        test_mask=test_mask,
+        in_channels=in_channels,
+        hidden_channels=args.hidden_dims,
+        out_channels=out_channels,
+        epochs=args.epochs,
+        learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay,
+        dropout=args.dropout,
+        device=device,
+        verbose=args.verbose
+    )
+    
+    print_comparison_summary(results)
+    
+    print("\nSaving results...")
+    summary_file = save_results(results, args.output_dir, timestamp)
+    print(f"  - Saved results to: {summary_file}")
+    
+    print("\nGenerating comparison plots...")
+    comparison_plot, curves_plot = plot_comparison(results, args.output_dir, timestamp)
+    print(f"  - Comparison plot: {comparison_plot}")
+    print(f"  - Training curves: {curves_plot}")
+    
+    print("\n" + "="*70)
+    print("EXPERIMENT COMPLETED")
+    print("="*70)
+    print(f"\nAll outputs saved to: {args.output_dir}")
+    
+    return results
+
+
+if __name__ == "__main__":
+    main()
