@@ -159,6 +159,46 @@ class DataPreprocessor:
         return data
 
     @staticmethod
+    def prepare_multi_time_step_data(
+        dataset: Dict,
+        start_time_step: int = 0,
+        end_time_step: int = None,
+        use_edge_weights: bool = False
+    ) -> List[Data]:
+        if end_time_step is None:
+            end_time_step = len(dataset['click_sequences'])
+        
+        data_list = []
+        for t in range(start_time_step, end_time_step):
+            if t < len(dataset['click_sequences']):
+                data = DataPreprocessor.prepare_graph_data(
+                    dataset, t, use_edge_weights
+                )
+                data_list.append(data)
+        
+        return data_list
+
+    @staticmethod
+    def prepare_temporal_features(
+        dataset: Dict,
+        num_time_steps: int = None
+    ) -> torch.Tensor:
+        if num_time_steps is None:
+            num_time_steps = len(dataset['click_sequences'])
+        
+        user_features = torch.FloatTensor(dataset['user_features'])
+        num_users = dataset['num_users']
+        num_items = dataset['num_items']
+        
+        temporal_features = []
+        for t in range(num_time_steps):
+            click_history = torch.FloatTensor(dataset['click_sequences'][t])
+            combined = torch.cat([user_features, click_history], dim=1)
+            temporal_features.append(combined)
+        
+        return torch.stack(temporal_features, dim=1)
+
+    @staticmethod
     def split_users(num_users: int, train_ratio: float = 0.7, val_ratio: float = 0.15) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         indices = np.arange(num_users)
         train_indices, temp_indices = train_test_split(

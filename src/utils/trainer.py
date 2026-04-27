@@ -10,6 +10,8 @@ import time
 
 
 class EarlyStopping:
+    VALID_MODES = {'max', 'min'}
+    
     def __init__(self, patience: int = 10, min_delta: float = 0.0, mode: str = 'max'):
         self.patience = patience
         self.min_delta = min_delta
@@ -17,6 +19,12 @@ class EarlyStopping:
         self.counter = 0
         self.best_score = None
         self.early_stop = False
+        
+        if mode not in self.VALID_MODES:
+            raise ValueError(
+                f"Invalid mode '{mode}'. "
+                f"Valid modes are: {self.VALID_MODES}"
+            )
         
         if mode == 'max':
             self.is_better = lambda score, best: score > best + min_delta
@@ -85,21 +93,26 @@ class MetricsTracker:
         test_precision: float,
         test_recall: float
     ):
-        self.metrics_history['test_acc'] = test_acc
-        self.metrics_history['test_f1'] = test_f1
-        self.metrics_history['test_precision'] = test_precision
-        self.metrics_history['test_recall'] = test_recall
+        self.metrics_history['test_acc'].append(test_acc)
+        self.metrics_history['test_f1'].append(test_f1)
+        self.metrics_history['test_precision'].append(test_precision)
+        self.metrics_history['test_recall'].append(test_recall)
 
     def get_summary(self) -> Dict:
+        test_acc_list = self.metrics_history.get('test_acc', [])
+        test_f1_list = self.metrics_history.get('test_f1', [])
+        test_precision_list = self.metrics_history.get('test_precision', [])
+        test_recall_list = self.metrics_history.get('test_recall', [])
+        
         return {
             'best_val_acc': max(self.metrics_history['val_acc']) if self.metrics_history['val_acc'] else 0.0,
             'best_val_f1': max(self.metrics_history['val_f1']) if self.metrics_history['val_f1'] else 0.0,
             'avg_epoch_time': np.mean(self.metrics_history['epoch_time']) if self.metrics_history['epoch_time'] else 0.0,
             'total_epochs': len(self.metrics_history['epoch_time']),
-            'test_acc': self.metrics_history.get('test_acc', 0.0),
-            'test_f1': self.metrics_history.get('test_f1', 0.0),
-            'test_precision': self.metrics_history.get('test_precision', 0.0),
-            'test_recall': self.metrics_history.get('test_recall', 0.0)
+            'test_acc': test_acc_list[-1] if test_acc_list else 0.0,
+            'test_f1': test_f1_list[-1] if test_f1_list else 0.0,
+            'test_precision': test_precision_list[-1] if test_precision_list else 0.0,
+            'test_recall': test_recall_list[-1] if test_recall_list else 0.0
         }
 
     def get_full_history(self) -> Dict:
@@ -172,7 +185,7 @@ class GCNTrainer:
             y = data.y.to(self.device)
             val_mask = val_mask.to(self.device)
             
-            logits = self.model(x, edge_index, edge_attr)
+            logits = self.model(x, edge_index, edge_attr, analyze_message=False)
             
             val_loss = self.criterion(logits[val_mask], y[val_mask]).item()
             
@@ -199,7 +212,7 @@ class GCNTrainer:
             y = data.y.to(self.device)
             test_mask = test_mask.to(self.device)
             
-            logits = self.model(x, edge_index, edge_attr)
+            logits = self.model(x, edge_index, edge_attr, analyze_message=False)
             
             test_preds = logits[test_mask].argmax(dim=1)
             test_labels = y[test_mask].cpu().numpy()
@@ -378,3 +391,300 @@ class NormalizationComparator:
                     stats[norm] = last_stats[norm]
         
         return stats
+
+
+class TemporalGCNTrainer:
+    def __init__(
+        self,
+        model: nn.Module,
+        device: Optional[torch.device] = None,
+        learning_rate: float = 0.01,
+        weight_decay: float = 5e-4,
+        patience: int = 15,
+        early_stopping_mode: str = 'max'
+    ):
+        self.model = model
+        self.device = device if device else torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.model.to(self.device)
+        
+        self.optimizer = optim.Adam(
+            self.model.parameters(),
+            lr=learning_rate,
+            weight_decay=weight_decay
+        )
+        
+        self.criterion = nn.CrossEntropyLoss()
+        self.early_stopping = EarlyStopping(
+            patience=patience, 
+            mode=early_stopping_mode
+        )
+        self.metrics_tracker = MetricsTracker()
+
+    def _prepare_data_list(
+        self,
+        data_list: List[Any],
+        train: bool = True
+    ) -> Tuple[List[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
+        x_list = []
+        edge_index_list = []
+        edge_attr_list = []
+        
+        for data in data_list:
+            x_list.append(data.x.to(self.device))
+            edge_index_list.append(data.edge_index.to(self.device))
+            if data.edge_attr is not None:
+                edge_attr_list.append(data.edge_attr.to(self.device))
+            else:
+                edge_attr_list.append(None)
+        
+        target_time_step = -1
+        y = data_list[target_time_step].y.to(self.device)
+        
+        return x_list, y, edge_index_list, edge_attr_list
+
+    def train_epoch(
+        self,
+        data_list: List[Any],
+        train_mask: torch.Tensor
+    ) -> Tuple[float, float, float]:
+        self.model.train()
+        self.optimizer.zero_grad()
+        
+        train_mask = train_mask.to(self.device)
+        target_data = data_list[-1]
+        y = target_data.y.to(self.device)
+        
+        logits = self.model(data_list, analyze_message=True)
+        
+        loss = self.criterion(logits[train_mask], y[train_mask])
+        loss.backward()
+        self.optimizer.step()
+        
+        train_preds = logits[train_mask].argmax(dim=1)
+        train_labels = y[train_mask].cpu().numpy()
+        train_preds_np = train_preds.cpu().numpy()
+        
+        train_acc = accuracy_score(train_labels, train_preds_np)
+        train_f1 = f1_score(train_labels, train_preds_np, average='weighted')
+        
+        return loss.item(), train_acc, train_f1
+
+    def validate(
+        self,
+        data_list: List[Any],
+        val_mask: torch.Tensor
+    ) -> Tuple[float, float, float]:
+        self.model.eval()
+        
+        with torch.no_grad():
+            val_mask = val_mask.to(self.device)
+            target_data = data_list[-1]
+            y = target_data.y.to(self.device)
+            
+            logits = self.model(data_list, analyze_message=False)
+            
+            val_loss = self.criterion(logits[val_mask], y[val_mask]).item()
+            
+            val_preds = logits[val_mask].argmax(dim=1)
+            val_labels = y[val_mask].cpu().numpy()
+            val_preds_np = val_preds.cpu().numpy()
+            
+            val_acc = accuracy_score(val_labels, val_preds_np)
+            val_f1 = f1_score(val_labels, val_preds_np, average='weighted')
+        
+        return val_loss, val_acc, val_f1
+
+    def test(
+        self,
+        data_list: List[Any],
+        test_mask: torch.Tensor
+    ) -> Tuple[float, float, float, float]:
+        self.model.eval()
+        
+        with torch.no_grad():
+            test_mask = test_mask.to(self.device)
+            target_data = data_list[-1]
+            y = target_data.y.to(self.device)
+            
+            logits = self.model(data_list, analyze_message=False)
+            
+            test_preds = logits[test_mask].argmax(dim=1)
+            test_labels = y[test_mask].cpu().numpy()
+            test_preds_np = test_preds.cpu().numpy()
+            
+            test_acc = accuracy_score(test_labels, test_preds_np)
+            test_f1 = f1_score(test_labels, test_preds_np, average='weighted')
+            test_precision = precision_score(test_labels, test_preds_np, average='weighted', zero_division=0)
+            test_recall = recall_score(test_labels, test_preds_np, average='weighted', zero_division=0)
+        
+        return test_acc, test_f1, test_precision, test_recall
+
+    def train(
+        self,
+        data_list: List[Any],
+        train_mask: torch.Tensor,
+        val_mask: torch.Tensor,
+        test_mask: torch.Tensor,
+        epochs: int = 100,
+        verbose: bool = True
+    ) -> Dict:
+        if verbose:
+            print(f"\nStarting temporal GCN training on {self.device}...")
+            print(f"Model: {self.model}")
+            print(f"Number of time steps: {len(data_list)}")
+        
+        best_val_acc = 0.0
+        best_model_state = None
+        
+        for epoch in range(epochs):
+            start_time = time.time()
+            
+            train_loss, train_acc, train_f1 = self.train_epoch(data_list, train_mask)
+            val_loss, val_acc, val_f1 = self.validate(data_list, val_mask)
+            
+            epoch_time = time.time() - start_time
+            
+            message_stats = None
+            if hasattr(self.model, 'get_message_stats'):
+                message_stats = self.model.get_message_stats()
+            
+            self.metrics_tracker.update_epoch(
+                train_loss=train_loss,
+                train_acc=train_acc,
+                train_f1=train_f1,
+                val_loss=val_loss,
+                val_acc=val_acc,
+                val_f1=val_f1,
+                epoch_time=epoch_time,
+                message_stats=message_stats
+            )
+            
+            if val_acc > best_val_acc:
+                best_val_acc = val_acc
+                best_model_state = {k: v.cpu().clone() for k, v in self.model.state_dict().items()}
+            
+            if verbose and (epoch + 1) % 10 == 0:
+                print(f"Epoch [{epoch+1}/{epochs}] - "
+                      f"Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f}, "
+                      f"Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}, "
+                      f"Time: {epoch_time:.2f}s")
+            
+            if self.early_stopping(val_acc):
+                if verbose:
+                    print(f"\nEarly stopping at epoch {epoch+1}")
+                break
+        
+        if best_model_state is not None:
+            self.model.load_state_dict(best_model_state)
+        
+        test_acc, test_f1, test_precision, test_recall = self.test(data_list, test_mask)
+        self.metrics_tracker.update_test(test_acc, test_f1, test_precision, test_recall)
+        
+        if verbose:
+            print(f"\nTest Results:")
+            print(f"  Accuracy:  {test_acc:.4f}")
+            print(f"  F1 Score:  {test_f1:.4f}")
+            print(f"  Precision: {test_precision:.4f}")
+            print(f"  Recall:    {test_recall:.4f}")
+        
+        return self.metrics_tracker.get_summary()
+
+    def get_metrics_history(self) -> Dict:
+        return self.metrics_tracker.get_full_history()
+
+
+class TemporalNormalizationComparator:
+    def __init__(
+        self,
+        normalizations: List[str] = ['symmetric', 'row', 'column', 'mean', 'sum'],
+        aggregator_types: List[str] = ['gru']
+    ):
+        self.normalizations = normalizations
+        self.aggregator_types = aggregator_types
+        self.results = {}
+
+    def run_comparison(
+        self,
+        data_list: List[Any],
+        train_mask: torch.Tensor,
+        val_mask: torch.Tensor,
+        test_mask: torch.Tensor,
+        in_channels: int,
+        hidden_channels: List[int],
+        out_channels: int,
+        temporal_hidden_dim: int = 64,
+        num_rnn_layers: int = 1,
+        epochs: int = 100,
+        learning_rate: float = 0.01,
+        weight_decay: float = 5e-4,
+        dropout: float = 0.5,
+        device: Optional[torch.device] = None,
+        verbose: bool = True
+    ) -> Dict:
+        from src.models.gcn_model import TemporalGCNBehaviorPredictor
+        
+        for norm in self.normalizations:
+            for agg_type in self.aggregator_types:
+                key = f"{norm}_{agg_type}"
+                
+                if verbose:
+                    print(f"\n{'='*60}")
+                    print(f"Training with normalization: {norm}, aggregator: {agg_type}")
+                    print(f"{'='*60}")
+                
+                model = TemporalGCNBehaviorPredictor(
+                    in_channels=in_channels,
+                    hidden_channels=hidden_channels,
+                    out_channels=out_channels,
+                    temporal_hidden_dim=temporal_hidden_dim,
+                    aggregator_type=agg_type,
+                    num_rnn_layers=num_rnn_layers,
+                    dropout=dropout,
+                    normalization=norm
+                )
+                
+                trainer = TemporalGCNTrainer(
+                    model=model,
+                    device=device,
+                    learning_rate=learning_rate,
+                    weight_decay=weight_decay
+                )
+                
+                summary = trainer.train(
+                    data_list=data_list,
+                    train_mask=train_mask,
+                    val_mask=val_mask,
+                    test_mask=test_mask,
+                    epochs=epochs,
+                    verbose=verbose
+                )
+                
+                history = trainer.get_metrics_history()
+                
+                self.results[key] = {
+                    'summary': summary,
+                    'history': history,
+                    'model': model,
+                    'normalization': norm,
+                    'aggregator': agg_type
+                }
+        
+        return self.results
+
+    def get_comparison_summary(self) -> Dict:
+        summary = {}
+        
+        for key, result in self.results.items():
+            summary[key] = {
+                'test_acc': result['summary']['test_acc'],
+                'test_f1': result['summary']['test_f1'],
+                'test_precision': result['summary']['test_precision'],
+                'test_recall': result['summary']['test_recall'],
+                'best_val_acc': result['summary']['best_val_acc'],
+                'avg_epoch_time': result['summary']['avg_epoch_time'],
+                'total_epochs': result['summary']['total_epochs'],
+                'normalization': result['normalization'],
+                'aggregator': result['aggregator']
+            }
+        
+        return summary

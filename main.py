@@ -8,7 +8,7 @@ import os
 from datetime import datetime
 
 from src.utils.data_loader import SocialNetworkDataGenerator, DataPreprocessor
-from src.utils.trainer import NormalizationComparator
+from src.utils.trainer import NormalizationComparator, TemporalNormalizationComparator
 
 
 def parse_args():
@@ -39,6 +39,37 @@ def parse_args():
         type=int,
         default=10,
         help='Number of time steps for click sequences (default: 10)'
+    )
+    parser.add_argument(
+        '--use_temporal',
+        action='store_true',
+        default=False,
+        help='Use temporal aggregation to leverage multi-step interaction information (default: False)'
+    )
+    parser.add_argument(
+        '--time_steps_to_use',
+        type=int,
+        default=5,
+        help='Number of time steps to use for temporal aggregation (default: 5)'
+    )
+    parser.add_argument(
+        '--aggregator_type',
+        type=str,
+        default='gru',
+        choices=['gru', 'lstm', 'attention', 'mean'],
+        help='Type of temporal aggregator (default: gru)'
+    )
+    parser.add_argument(
+        '--temporal_hidden_dim',
+        type=int,
+        default=64,
+        help='Hidden dimension for temporal aggregator (default: 64)'
+    )
+    parser.add_argument(
+        '--num_rnn_layers',
+        type=int,
+        default=1,
+        help='Number of RNN layers for temporal aggregator (default: 1)'
     )
     parser.add_argument(
         '--hidden_dims',
@@ -316,7 +347,12 @@ def main():
         print(f"  Num Users:      {args.num_users}")
         print(f"  Num Items:      {args.num_items}")
         print(f"  Avg Degree:     {args.avg_degree}")
-        print(f"  Time Steps:     {args.num_time_steps}")
+        print(f"  Total Time Steps: {args.num_time_steps}")
+        if args.use_temporal:
+            print(f"  Use Temporal:   Yes")
+            print(f"  Time Steps Used: {args.time_steps_to_use}")
+            print(f"  Aggregator Type: {args.aggregator_type}")
+            print(f"  Temporal Hidden Dim: {args.temporal_hidden_dim}")
         print(f"  Hidden Dims:    {args.hidden_dims}")
         print(f"  Dropout:        {args.dropout}")
         print(f"  Learning Rate:  {args.learning_rate}")
@@ -338,9 +374,6 @@ def main():
     print(f"  - Generated graph with {dataset['num_users']} users and {dataset['edge_index'].shape[1]} edges")
     print(f"  - Average degree: {dataset['edge_index'].shape[1] / dataset['num_users']:.2f}")
     
-    time_step = 0
-    data = DataPreprocessor.prepare_graph_data(dataset, time_step)
-    
     train_indices, val_indices, test_indices = DataPreprocessor.split_users(args.num_users)
     train_mask, val_mask, test_mask = DataPreprocessor.create_masks(
         args.num_users, train_indices, val_indices, test_indices
@@ -348,29 +381,76 @@ def main():
     
     print(f"  - Train users: {train_mask.sum().item()}, Val users: {val_mask.sum().item()}, Test users: {test_mask.sum().item()}")
     
-    in_channels = data.x.shape[1]
-    out_channels = args.num_items
-    
-    print(f"\nFeature dimensions: {in_channels}")
-    print(f"Number of items (classes): {out_channels}")
-    
-    comparator = NormalizationComparator(normalizations=args.normalizations)
-    
-    results = comparator.run_comparison(
-        data=data,
-        train_mask=train_mask,
-        val_mask=val_mask,
-        test_mask=test_mask,
-        in_channels=in_channels,
-        hidden_channels=args.hidden_dims,
-        out_channels=out_channels,
-        epochs=args.epochs,
-        learning_rate=args.learning_rate,
-        weight_decay=args.weight_decay,
-        dropout=args.dropout,
-        device=device,
-        verbose=args.verbose
-    )
+    if args.use_temporal:
+        time_steps_to_use = min(args.time_steps_to_use, args.num_time_steps - 1)
+        start_time_step = max(0, args.num_time_steps - time_steps_to_use - 1)
+        
+        print(f"\nPreparing multi-time-step data...")
+        print(f"  - Using time steps: {start_time_step} to {args.num_time_steps - 2}")
+        
+        data_list = DataPreprocessor.prepare_multi_time_step_data(
+            dataset,
+            start_time_step=start_time_step,
+            end_time_step=args.num_time_steps - 1
+        )
+        
+        print(f"  - Prepared {len(data_list)} time steps of data")
+        
+        in_channels = data_list[0].x.shape[1]
+        out_channels = args.num_items
+        
+        print(f"\nFeature dimensions: {in_channels}")
+        print(f"Number of items (classes): {out_channels}")
+        
+        comparator = TemporalNormalizationComparator(
+            normalizations=args.normalizations,
+            aggregator_types=[args.aggregator_type]
+        )
+        
+        results = comparator.run_comparison(
+            data_list=data_list,
+            train_mask=train_mask,
+            val_mask=val_mask,
+            test_mask=test_mask,
+            in_channels=in_channels,
+            hidden_channels=args.hidden_dims,
+            out_channels=out_channels,
+            temporal_hidden_dim=args.temporal_hidden_dim,
+            num_rnn_layers=args.num_rnn_layers,
+            epochs=args.epochs,
+            learning_rate=args.learning_rate,
+            weight_decay=args.weight_decay,
+            dropout=args.dropout,
+            device=device,
+            verbose=args.verbose
+        )
+    else:
+        time_step = 0
+        data = DataPreprocessor.prepare_graph_data(dataset, time_step)
+        
+        in_channels = data.x.shape[1]
+        out_channels = args.num_items
+        
+        print(f"\nFeature dimensions: {in_channels}")
+        print(f"Number of items (classes): {out_channels}")
+        
+        comparator = NormalizationComparator(normalizations=args.normalizations)
+        
+        results = comparator.run_comparison(
+            data=data,
+            train_mask=train_mask,
+            val_mask=val_mask,
+            test_mask=test_mask,
+            in_channels=in_channels,
+            hidden_channels=args.hidden_dims,
+            out_channels=out_channels,
+            epochs=args.epochs,
+            learning_rate=args.learning_rate,
+            weight_decay=args.weight_decay,
+            dropout=args.dropout,
+            device=device,
+            verbose=args.verbose
+        )
     
     print_comparison_summary(results)
     
