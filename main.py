@@ -72,6 +72,19 @@ def parse_args():
         help='Number of RNN layers for temporal aggregator (default: 1)'
     )
     parser.add_argument(
+        '--early_stopping_mode',
+        type=str,
+        default='max',
+        choices=['max', 'min'],
+        help='Early stopping mode: max (higher is better) or min (lower is better) (default: max)'
+    )
+    parser.add_argument(
+        '--no_collect_message_stats',
+        action='store_true',
+        default=False,
+        help='Disable message passing stats collection (default: False)'
+    )
+    parser.add_argument(
         '--hidden_dims',
         type=int,
         nargs='+',
@@ -354,6 +367,8 @@ def main():
             print(f"  Aggregator Type: {args.aggregator_type}")
             print(f"  Temporal Hidden Dim: {args.temporal_hidden_dim}")
         print(f"  Hidden Dims:    {args.hidden_dims}")
+        print(f"  Early Stop Mode: {args.early_stopping_mode}")
+        print(f"  Collect Msg Stats: {not args.no_collect_message_stats}")
         print(f"  Dropout:        {args.dropout}")
         print(f"  Learning Rate:  {args.learning_rate}")
         print(f"  Weight Decay:   {args.weight_decay}")
@@ -421,6 +436,8 @@ def main():
             learning_rate=args.learning_rate,
             weight_decay=args.weight_decay,
             dropout=args.dropout,
+            early_stopping_mode=args.early_stopping_mode,
+            collect_message_stats=not args.no_collect_message_stats,
             device=device,
             verbose=args.verbose
         )
@@ -448,6 +465,8 @@ def main():
             learning_rate=args.learning_rate,
             weight_decay=args.weight_decay,
             dropout=args.dropout,
+            early_stopping_mode=args.early_stopping_mode,
+            collect_message_stats=not args.no_collect_message_stats,
             device=device,
             verbose=args.verbose
         )

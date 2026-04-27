@@ -126,7 +126,9 @@ class GCNTrainer:
         device: Optional[torch.device] = None,
         learning_rate: float = 0.01,
         weight_decay: float = 5e-4,
-        patience: int = 15
+        patience: int = 15,
+        early_stopping_mode: str = 'max',
+        collect_message_stats: bool = True
     ):
         self.model = model
         self.device = device if device else torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -139,8 +141,12 @@ class GCNTrainer:
         )
         
         self.criterion = nn.CrossEntropyLoss()
-        self.early_stopping = EarlyStopping(patience=patience, mode='max')
+        self.early_stopping = EarlyStopping(
+            patience=patience, 
+            mode=early_stopping_mode
+        )
         self.metrics_tracker = MetricsTracker()
+        self.collect_message_stats = collect_message_stats
 
     def train_epoch(
         self,
@@ -156,7 +162,7 @@ class GCNTrainer:
         y = data.y.to(self.device)
         train_mask = train_mask.to(self.device)
         
-        logits = self.model(x, edge_index, edge_attr, analyze_message=True)
+        logits = self.model(x, edge_index, edge_attr, analyze_message=self.collect_message_stats)
         
         loss = self.criterion(logits[train_mask], y[train_mask])
         loss.backward()
@@ -185,7 +191,7 @@ class GCNTrainer:
             y = data.y.to(self.device)
             val_mask = val_mask.to(self.device)
             
-            logits = self.model(x, edge_index, edge_attr, analyze_message=False)
+            logits = self.model(x, edge_index, edge_attr, analyze_message=self.collect_message_stats)
             
             val_loss = self.criterion(logits[val_mask], y[val_mask]).item()
             
@@ -212,7 +218,7 @@ class GCNTrainer:
             y = data.y.to(self.device)
             test_mask = test_mask.to(self.device)
             
-            logits = self.model(x, edge_index, edge_attr, analyze_message=False)
+            logits = self.model(x, edge_index, edge_attr, analyze_message=self.collect_message_stats)
             
             test_preds = logits[test_mask].argmax(dim=1)
             test_labels = y[test_mask].cpu().numpy()
@@ -319,6 +325,8 @@ class NormalizationComparator:
         learning_rate: float = 0.01,
         weight_decay: float = 5e-4,
         dropout: float = 0.5,
+        early_stopping_mode: str = 'max',
+        collect_message_stats: bool = True,
         device: Optional[torch.device] = None,
         verbose: bool = True
     ) -> Dict:
@@ -342,7 +350,9 @@ class NormalizationComparator:
                 model=model,
                 device=device,
                 learning_rate=learning_rate,
-                weight_decay=weight_decay
+                weight_decay=weight_decay,
+                early_stopping_mode=early_stopping_mode,
+                collect_message_stats=collect_message_stats
             )
             
             summary = trainer.train(
@@ -401,7 +411,8 @@ class TemporalGCNTrainer:
         learning_rate: float = 0.01,
         weight_decay: float = 5e-4,
         patience: int = 15,
-        early_stopping_mode: str = 'max'
+        early_stopping_mode: str = 'max',
+        collect_message_stats: bool = True
     ):
         self.model = model
         self.device = device if device else torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -419,28 +430,7 @@ class TemporalGCNTrainer:
             mode=early_stopping_mode
         )
         self.metrics_tracker = MetricsTracker()
-
-    def _prepare_data_list(
-        self,
-        data_list: List[Any],
-        train: bool = True
-    ) -> Tuple[List[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
-        x_list = []
-        edge_index_list = []
-        edge_attr_list = []
-        
-        for data in data_list:
-            x_list.append(data.x.to(self.device))
-            edge_index_list.append(data.edge_index.to(self.device))
-            if data.edge_attr is not None:
-                edge_attr_list.append(data.edge_attr.to(self.device))
-            else:
-                edge_attr_list.append(None)
-        
-        target_time_step = -1
-        y = data_list[target_time_step].y.to(self.device)
-        
-        return x_list, y, edge_index_list, edge_attr_list
+        self.collect_message_stats = collect_message_stats
 
     def train_epoch(
         self,
@@ -454,7 +444,7 @@ class TemporalGCNTrainer:
         target_data = data_list[-1]
         y = target_data.y.to(self.device)
         
-        logits = self.model(data_list, analyze_message=True)
+        logits = self.model(data_list, analyze_message=self.collect_message_stats)
         
         loss = self.criterion(logits[train_mask], y[train_mask])
         loss.backward()
@@ -481,7 +471,7 @@ class TemporalGCNTrainer:
             target_data = data_list[-1]
             y = target_data.y.to(self.device)
             
-            logits = self.model(data_list, analyze_message=False)
+            logits = self.model(data_list, analyze_message=self.collect_message_stats)
             
             val_loss = self.criterion(logits[val_mask], y[val_mask]).item()
             
@@ -506,7 +496,7 @@ class TemporalGCNTrainer:
             target_data = data_list[-1]
             y = target_data.y.to(self.device)
             
-            logits = self.model(data_list, analyze_message=False)
+            logits = self.model(data_list, analyze_message=self.collect_message_stats)
             
             test_preds = logits[test_mask].argmax(dim=1)
             test_labels = y[test_mask].cpu().numpy()
@@ -618,6 +608,8 @@ class TemporalNormalizationComparator:
         learning_rate: float = 0.01,
         weight_decay: float = 5e-4,
         dropout: float = 0.5,
+        early_stopping_mode: str = 'max',
+        collect_message_stats: bool = True,
         device: Optional[torch.device] = None,
         verbose: bool = True
     ) -> Dict:
@@ -647,7 +639,9 @@ class TemporalNormalizationComparator:
                     model=model,
                     device=device,
                     learning_rate=learning_rate,
-                    weight_decay=weight_decay
+                    weight_decay=weight_decay,
+                    early_stopping_mode=early_stopping_mode,
+                    collect_message_stats=collect_message_stats
                 )
                 
                 summary = trainer.train(
