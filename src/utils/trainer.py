@@ -47,6 +47,98 @@ class EarlyStopping:
         return self.early_stop
 
 
+class DualMetricEarlyStopping:
+    VALID_MODES = {'max', 'min'}
+    
+    def __init__(
+        self,
+        patience: int = 15,
+        min_delta_acc: float = 0.0,
+        min_delta_loss: float = 0.0,
+        acc_mode: str = 'max',
+        loss_mode: str = 'min',
+        both_needed: bool = True
+    ):
+        self.patience = patience
+        self.min_delta_acc = min_delta_acc
+        self.min_delta_loss = min_delta_loss
+        self.acc_mode = acc_mode
+        self.loss_mode = loss_mode
+        self.both_needed = both_needed
+        
+        self.counter_acc = 0
+        self.counter_loss = 0
+        self.best_acc = None
+        self.best_loss = None
+        self.early_stop = False
+        
+        if acc_mode not in self.VALID_MODES:
+            raise ValueError(
+                f"Invalid acc_mode '{acc_mode}'. "
+                f"Valid modes are: {self.VALID_MODES}"
+            )
+        
+        if loss_mode not in self.VALID_MODES:
+            raise ValueError(
+                f"Invalid loss_mode '{loss_mode}'. "
+                f"Valid modes are: {self.VALID_MODES}"
+            )
+        
+        if acc_mode == 'max':
+            self.is_better_acc = lambda score, best: score > best + min_delta_acc
+        else:
+            self.is_better_acc = lambda score, best: score < best - min_delta_acc
+        
+        if loss_mode == 'max':
+            self.is_better_loss = lambda score, best: score > best + min_delta_loss
+        else:
+            self.is_better_loss = lambda score, best: score < best - min_delta_loss
+
+    def __call__(self, val_acc: float, val_loss: float) -> bool:
+        acc_improved = False
+        loss_improved = False
+        
+        if self.best_acc is None:
+            self.best_acc = val_acc
+            acc_improved = True
+        else:
+            if self.is_better_acc(val_acc, self.best_acc):
+                self.best_acc = val_acc
+                self.counter_acc = 0
+                acc_improved = True
+            else:
+                self.counter_acc += 1
+        
+        if self.best_loss is None:
+            self.best_loss = val_loss
+            loss_improved = True
+        else:
+            if self.is_better_loss(val_loss, self.best_loss):
+                self.best_loss = val_loss
+                self.counter_loss = 0
+                loss_improved = True
+            else:
+                self.counter_loss += 1
+        
+        if self.both_needed:
+            if not acc_improved and not loss_improved:
+                if self.counter_acc >= self.patience and self.counter_loss >= self.patience:
+                    self.early_stop = True
+        else:
+            if not acc_improved or not loss_improved:
+                if self.counter_acc >= self.patience or self.counter_loss >= self.patience:
+                    self.early_stop = True
+        
+        return self.early_stop
+
+    def reset(self):
+        self.counter_acc = 0
+        self.counter_loss = 0
+        self.best_acc = None
+        self.best_loss = None
+        self.early_stop = False
+
+
 class MetricsTracker:
     def __init__(self):
         self.metrics_history = {
@@ -753,6 +845,45 @@ class HypergraphMetricsTracker(MetricsTracker):
         return base_summary
 
 
+def compute_user_activity_weights(
+    click_history: torch.Tensor,
+    click_sequences: Optional[list] = None,
+    num_time_steps: int = 1,
+    sparse_user_mask: Optional[torch.Tensor] = None,
+    weight_factor: float = 2.0,
+    smoothing: float = 1.0
+) -> torch.Tensor:
+    num_users = click_history.size(0)
+    
+    if click_sequences is not None and len(click_sequences) > 0:
+        total_clicks = torch.zeros(num_users, device=click_history.device)
+        for t in range(len(click_sequences)):
+            clicks_t = click_sequences[t].to(click_history.device)
+            total_clicks += clicks_t.sum(dim=1)
+    else:
+        total_clicks = click_history.sum(dim=1)
+    
+    activity = total_clicks + smoothing
+    min_activity = activity.min().item()
+    max_activity = activity.max().item()
+    
+    if max_activity > min_activity:
+        normalized_activity = (activity - min_activity) / (max_activity - min_activity)
+        weights = 1.0 + (weight_factor - 1.0) * (1.0 - normalized_activity)
+    else:
+        weights = torch.ones(num_users, device=click_history.device)
+    
+    if sparse_user_mask is not None:
+        sparse_user_mask = sparse_user_mask.to(click_history.device)
+        weights = torch.where(
+            sparse_user_mask,
+            weights * weight_factor,
+            weights
+        )
+    
+    return weights
+
+
 class HypergraphTrainer:
     def __init__(
         self,
@@ -763,9 +894,17 @@ class HypergraphTrainer:
         learning_rate: float = 0.01,
         weight_decay: float = 5e-4,
         patience: int = 15,
-        early_stopping_mode: str = 'max',
+        use_dual_early_stopping: bool = True,
+        min_delta_acc: float = 0.0,
+        min_delta_loss: float = 0.0,
+        acc_mode: str = 'max',
+        loss_mode: str = 'min',
+        both_needed_for_early_stop: bool = True,
         collect_attention: bool = True,
-        k_for_hit_rate: int = 10
+        k_for_hit_rate: int = 10,
+        use_dynamic_loss_weights: bool = True,
+        loss_weight_factor: float = 2.0,
+        weight_smoothing: float = 1.0
     ):
         self.model = model
         self.num_users = num_users
@@ -779,16 +918,35 @@ class HypergraphTrainer:
             weight_decay=weight_decay
         )
         
-        self.criterion = nn.CrossEntropyLoss()
-        self.early_stopping = EarlyStopping(
-            patience=patience, 
-            mode=early_stopping_mode
-        )
+        self.criterion = nn.CrossEntropyLoss(reduction='none')
+        
+        self.use_dual_early_stopping = use_dual_early_stopping
+        
+        if use_dual_early_stopping:
+            self.early_stopping = DualMetricEarlyStopping(
+                patience=patience,
+                min_delta_acc=min_delta_acc,
+                min_delta_loss=min_delta_loss,
+                acc_mode=acc_mode,
+                loss_mode=loss_mode,
+                both_needed=both_needed_for_early_stop
+            )
+        else:
+            self.early_stopping = EarlyStopping(
+                patience=patience,
+                mode=acc_mode
+            )
+        
         self.metrics_tracker = HypergraphMetricsTracker()
         self.collect_attention = collect_attention
         self.k_for_hit_rate = k_for_hit_rate
         
+        self.use_dynamic_loss_weights = use_dynamic_loss_weights
+        self.loss_weight_factor = loss_weight_factor
+        self.weight_smoothing = weight_smoothing
+        
         self.attention_history = []
+        self.loss_weights_history = []
 
     def train_epoch(
         self,
@@ -800,7 +958,8 @@ class HypergraphTrainer:
         item_node_offset: int,
         labels: torch.Tensor,
         train_mask: torch.Tensor,
-        sparse_user_mask: Optional[torch.Tensor] = None
+        sparse_user_mask: Optional[torch.Tensor] = None,
+        click_sequences: Optional[list] = None
     ) -> Tuple[float, float, float, float]:
         self.model.train()
         self.optimizer.zero_grad()
@@ -824,7 +983,23 @@ class HypergraphTrainer:
         if attention_info is not None:
             self.attention_history.append(attention_info)
         
-        loss = self.criterion(logits[train_mask], labels[train_mask])
+        if self.use_dynamic_loss_weights:
+            loss_weights = compute_user_activity_weights(
+                click_history=click_history,
+                click_sequences=click_sequences,
+                sparse_user_mask=sparse_user_mask,
+                weight_factor=self.loss_weight_factor,
+                smoothing=self.weight_smoothing
+            )
+            self.loss_weights_history.append(loss_weights.cpu().clone())
+            
+            loss_per_sample = self.criterion(logits[train_mask], labels[train_mask])
+            weights_train = loss_weights[train_mask]
+            loss = (loss_per_sample * weights_train).mean()
+        else:
+            loss_per_sample = self.criterion(logits[train_mask], labels[train_mask])
+            loss = loss_per_sample.mean()
+        
         loss.backward()
         self.optimizer.step()
         
@@ -986,6 +1161,7 @@ class HypergraphTrainer:
         test_mask: torch.Tensor,
         sparse_user_mask: Optional[torch.Tensor] = None,
         dense_user_mask: Optional[torch.Tensor] = None,
+        click_sequences: Optional[list] = None,
         epochs: int = 100,
         verbose: bool = True
     ) -> Dict:
@@ -993,6 +1169,8 @@ class HypergraphTrainer:
             print(f"\nStarting Hypergraph Network training on {self.device}...")
             print(f"Model: {self.model}")
             print(f"K for HitRate: {self.k_for_hit_rate}")
+            print(f"Use Dual Early Stopping: {self.use_dual_early_stopping}")
+            print(f"Use Dynamic Loss Weights: {self.use_dynamic_loss_weights}")
         
         best_val_hit_rate = 0.0
         best_model_state = None
@@ -1003,7 +1181,7 @@ class HypergraphTrainer:
             train_loss, train_acc, train_f1, train_hit_rate = self.train_epoch(
                 user_features, click_history, hyperedges, hyperedge_sizes,
                 user_node_offset, item_node_offset, labels, train_mask,
-                sparse_user_mask
+                sparse_user_mask, click_sequences
             )
             
             val_loss, val_acc, val_f1, val_hit_rate, sparse_val_hit_rate = self.validate(
@@ -1034,13 +1212,20 @@ class HypergraphTrainer:
                 sparse_str = f", Sparse HR@10: {sparse_val_hit_rate:.4f}" if sparse_val_hit_rate is not None else ""
                 print(f"Epoch [{epoch+1}/{epochs}] - "
                       f"Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f}, "
+                      f"Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}, "
                       f"Val HitRate@{self.k_for_hit_rate}: {val_hit_rate:.4f}{sparse_str}, "
                       f"Time: {epoch_time:.2f}s")
             
-            if self.early_stopping(val_hit_rate):
-                if verbose:
-                    print(f"\nEarly stopping at epoch {epoch+1}")
-                break
+            if self.use_dual_early_stopping:
+                if self.early_stopping(val_acc, val_loss):
+                    if verbose:
+                        print(f"\nEarly stopping at epoch {epoch+1} (both val_acc and val_loss not improving)")
+                    break
+            else:
+                if self.early_stopping(val_acc):
+                    if verbose:
+                        print(f"\nEarly stopping at epoch {epoch+1}")
+                    break
         
         if best_model_state is not None:
             self.model.load_state_dict(best_model_state)
@@ -1135,6 +1320,9 @@ class HypergraphVsGCNComparator:
             use_co_attention=hypergraph_config.get('use_co_attention', True)
         )
         
+        use_dual_early_stopping = hypergraph_config.get('use_dual_early_stopping', True)
+        use_dynamic_loss_weights = hypergraph_config.get('use_dynamic_loss_weights', True)
+        
         hypergraph_trainer = HypergraphTrainer(
             model=hypergraph_model,
             num_users=self.num_users,
@@ -1142,8 +1330,17 @@ class HypergraphVsGCNComparator:
             device=device,
             learning_rate=learning_rate,
             weight_decay=weight_decay,
+            use_dual_early_stopping=use_dual_early_stopping,
+            min_delta_acc=hypergraph_config.get('min_delta_acc', 0.0),
+            min_delta_loss=hypergraph_config.get('min_delta_loss', 0.0),
+            acc_mode=hypergraph_config.get('acc_mode', 'max'),
+            use_dynamic_loss_weights=use_dynamic_loss_weights,
+            loss_weight_factor=hypergraph_config.get('loss_weight_factor', 2.0),
+            weight_smoothing=hypergraph_config.get('weight_smoothing', 1.0),
             k_for_hit_rate=self.k_for_hit_rate
         )
+        
+        click_sequences = hypergraph_config.get('click_sequences')
         
         hypergraph_summary = hypergraph_trainer.train(
             user_features=user_features,
@@ -1158,6 +1355,7 @@ class HypergraphVsGCNComparator:
             test_mask=test_mask,
             sparse_user_mask=sparse_user_mask,
             dense_user_mask=dense_user_mask,
+            click_sequences=click_sequences,
             epochs=epochs,
             verbose=verbose
         )

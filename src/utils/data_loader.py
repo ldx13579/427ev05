@@ -199,13 +199,26 @@ class DataPreprocessor:
         return torch.stack(temporal_features, dim=1)
 
     @staticmethod
-    def split_users(num_users: int, train_ratio: float = 0.7, val_ratio: float = 0.15) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def split_users(
+        num_users: int, 
+        train_ratio: float = 0.7, 
+        val_ratio: float = 0.15,
+        random_state: int = 42
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         indices = np.arange(num_users)
+        
+        test_ratio = 1.0 - train_ratio - val_ratio
+        val_ratio_adjusted = val_ratio / (val_ratio + test_ratio)
+        
         train_indices, temp_indices = train_test_split(
-            indices, test_size=1 - train_ratio, random_state=42
+            indices, 
+            test_size=1 - train_ratio, 
+            random_state=random_state
         )
         val_indices, test_indices = train_test_split(
-            temp_indices, test_size=0.5, random_state=42
+            temp_indices, 
+            test_size=1 - val_ratio_adjusted, 
+            random_state=random_state
         )
         
         return train_indices, val_indices, test_indices

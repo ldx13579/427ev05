@@ -119,11 +119,59 @@ def parse_args():
         help='Also run GCN for comparison with hypergraph (default: False)'
     )
     parser.add_argument(
+        '--use_dual_early_stopping',
+        action='store_true',
+        default=True,
+        help='Use dual metric early stopping (both val_acc and val_loss) (default: True)'
+    )
+    parser.add_argument(
+        '--no_dual_early_stopping',
+        action='store_true',
+        default=False,
+        help='Disable dual metric early stopping (use single metric only) (default: False)'
+    )
+    parser.add_argument(
         '--early_stopping_mode',
         type=str,
         default='max',
         choices=['max', 'min'],
-        help='Early stopping mode: max (higher is better) or min (lower is better) (default: max)'
+        help='Early stopping mode for single metric: max (higher is better) or min (lower is better) (default: max)'
+    )
+    parser.add_argument(
+        '--min_delta_acc',
+        type=float,
+        default=0.0,
+        help='Minimum delta for accuracy improvement in dual early stopping (default: 0.0)'
+    )
+    parser.add_argument(
+        '--min_delta_loss',
+        type=float,
+        default=0.0,
+        help='Minimum delta for loss improvement in dual early stopping (default: 0.0)'
+    )
+    parser.add_argument(
+        '--use_dynamic_loss_weights',
+        action='store_true',
+        default=True,
+        help='Use dynamic loss weights based on user activity (default: True)'
+    )
+    parser.add_argument(
+        '--no_dynamic_loss_weights',
+        action='store_true',
+        default=False,
+        help='Disable dynamic loss weights (use uniform weights) (default: False)'
+    )
+    parser.add_argument(
+        '--loss_weight_factor',
+        type=float,
+        default=2.0,
+        help='Weight factor for sparse users in dynamic loss weighting (default: 2.0)'
+    )
+    parser.add_argument(
+        '--weight_smoothing',
+        type=float,
+        default=1.0,
+        help='Smoothing factor for loss weight calculation (default: 1.0)'
     )
     parser.add_argument(
         '--no_collect_message_stats',
@@ -556,15 +604,25 @@ def run_hypergraph_experiment(args, device, timestamp):
     print("TEMPORAL HYPERGRAPH NETWORK EXPERIMENT")
     print("="*70)
     
+    use_dual_early_stopping = args.use_dual_early_stopping and not args.no_dual_early_stopping
+    use_dynamic_loss_weights = args.use_dynamic_loss_weights and not args.no_dynamic_loss_weights
+    
     print(f"\nConfiguration:")
     print(f"  Device:         {device}")
     print(f"  Num Users:      {args.num_users}")
     print(f"  Num Items:      {args.num_items}")
     print(f"  Time Steps:     {args.num_time_steps}")
+    print(f"  Random Seed:    {args.seed}")
     print(f"  Sparsity Level: {args.sparsity_level}")
     print(f"  K for HitRate:  {args.k_for_hitrate}")
     print(f"  Generate Heatmaps: {args.generate_heatmaps}")
     print(f"  Run GCN Comparison: {args.run_gcn_comparison}")
+    print(f"  Use Dual Early Stopping: {use_dual_early_stopping}")
+    print(f"  Use Dynamic Loss Weights: {use_dynamic_loss_weights}")
+    
+    print(f"\n{'='*70}")
+    print(f"UNIFIED DATA GENERATION (Seed: {args.seed})")
+    print(f"{'='*70}")
     
     print("\nGenerating social network data...")
     generator = SocialNetworkDataGenerator(
@@ -592,10 +650,18 @@ def run_hypergraph_experiment(args, device, timestamp):
     print(f"  - Sparse users: {sparse_info['num_sparse_users']} ({args.sparsity_level*100:.0f}%)")
     print(f"  - Dense users:  {sparse_info['num_dense_users']}")
     
-    train_indices, val_indices, test_indices = DataPreprocessor.split_users(args.num_users)
+    print("\nGenerating unified train/val/test split...")
+    train_indices, val_indices, test_indices = DataPreprocessor.split_users(
+        args.num_users, 
+        random_state=args.seed
+    )
     train_mask, val_mask, test_mask = DataPreprocessor.create_masks(
         args.num_users, train_indices, val_indices, test_indices
     )
+    
+    print(f"  - Train users: {train_mask.sum().item()}")
+    print(f"  - Val users:   {val_mask.sum().item()}")
+    print(f"  - Test users:  {test_mask.sum().item()}")
     
     sparse_user_mask = sparse_gen.create_sparse_user_masks(args.num_users, sparse_user_indices)
     dense_user_mask = ~sparse_user_mask
@@ -608,9 +674,10 @@ def run_hypergraph_experiment(args, device, timestamp):
         user_feature_dim=5
     )
     
+    window_size = round(min(5, args.num_time_steps))
     hypergraph_data = hg_builder.build_temporal_hyperedges(
         click_sequences=dataset['click_sequences'],
-        window_size=min(5, args.num_time_steps),
+        window_size=window_size,
         include_user_self=True
     )
     
@@ -618,7 +685,7 @@ def run_hypergraph_experiment(args, device, timestamp):
     print(f"  - Cross-time hyperedges: {len(hypergraph_data['cross_time_hyperedges'])}")
     print(f"  - Average hyperedge size: {hypergraph_data['hyperedge_sizes'].float().mean().item():.2f}")
     
-    target_time_step = args.num_time_steps - 2
+    target_time_step = round(args.num_time_steps - 2)
     user_features = torch.FloatTensor(dataset['user_features'])
     click_history = torch.FloatTensor(dataset['click_sequences'][target_time_step])
     labels = torch.LongTensor(dataset['next_clicks'][target_time_step])
@@ -642,7 +709,15 @@ def run_hypergraph_experiment(args, device, timestamp):
         'num_attention_heads': 4,
         'hypergraph_attention_dim': 64,
         'dropout': args.dropout,
-        'use_co_attention': True
+        'use_co_attention': True,
+        'click_sequences': dataset['click_sequences'],
+        'use_dual_early_stopping': use_dual_early_stopping,
+        'min_delta_acc': args.min_delta_acc,
+        'min_delta_loss': args.min_delta_loss,
+        'acc_mode': args.early_stopping_mode,
+        'use_dynamic_loss_weights': use_dynamic_loss_weights,
+        'loss_weight_factor': args.loss_weight_factor,
+        'weight_smoothing': args.weight_smoothing
     }
     
     if args.run_gcn_comparison:
