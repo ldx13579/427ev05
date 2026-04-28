@@ -682,3 +682,554 @@ class TemporalNormalizationComparator:
             }
         
         return summary
+
+
+def compute_hit_rate_at_k(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    k: int = 10
+) -> float:
+    batch_size = labels.size(0)
+    if batch_size == 0:
+        return 0.0
+    
+    _, top_k_indices = logits.topk(k, dim=1)
+    labels_expanded = labels.unsqueeze(1).expand(-1, k)
+    hits = (top_k_indices == labels_expanded).any(dim=1)
+    hit_rate = hits.float().mean().item()
+    
+    return hit_rate
+
+
+def compute_hit_rate_per_user(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    k: int = 10
+) -> torch.Tensor:
+    batch_size = labels.size(0)
+    if batch_size == 0:
+        return torch.tensor([])
+    
+    _, top_k_indices = logits.topk(k, dim=1)
+    labels_expanded = labels.unsqueeze(1).expand(-1, k)
+    hits = (top_k_indices == labels_expanded).any(dim=1)
+    
+    return hits.float()
+
+
+class HypergraphMetricsTracker(MetricsTracker):
+    def __init__(self):
+        super().__init__()
+        self.metrics_history['hit_rate@10'] = []
+        self.metrics_history['sparse_hit_rate@10'] = []
+        self.metrics_history['dense_hit_rate@10'] = []
+
+    def update_hit_rate(
+        self,
+        hit_rate: float,
+        sparse_hit_rate: Optional[float] = None,
+        dense_hit_rate: Optional[float] = None
+    ):
+        self.metrics_history['hit_rate@10'].append(hit_rate)
+        if sparse_hit_rate is not None:
+            self.metrics_history['sparse_hit_rate@10'].append(sparse_hit_rate)
+        if dense_hit_rate is not None:
+            self.metrics_history['dense_hit_rate@10'].append(dense_hit_rate)
+
+    def get_summary(self) -> Dict:
+        base_summary = super().get_summary()
+        
+        hit_rate_list = self.metrics_history.get('hit_rate@10', [])
+        sparse_hit_rate_list = self.metrics_history.get('sparse_hit_rate@10', [])
+        dense_hit_rate_list = self.metrics_history.get('dense_hit_rate@10', [])
+        
+        base_summary.update({
+            'hit_rate@10': hit_rate_list[-1] if hit_rate_list else 0.0,
+            'sparse_hit_rate@10': sparse_hit_rate_list[-1] if sparse_hit_rate_list else 0.0,
+            'dense_hit_rate@10': dense_hit_rate_list[-1] if dense_hit_rate_list else 0.0,
+            'avg_hit_rate@10': np.mean(hit_rate_list) if hit_rate_list else 0.0
+        })
+        
+        return base_summary
+
+
+class HypergraphTrainer:
+    def __init__(
+        self,
+        model: nn.Module,
+        num_users: int,
+        num_items: int,
+        device: Optional[torch.device] = None,
+        learning_rate: float = 0.01,
+        weight_decay: float = 5e-4,
+        patience: int = 15,
+        early_stopping_mode: str = 'max',
+        collect_attention: bool = True,
+        k_for_hit_rate: int = 10
+    ):
+        self.model = model
+        self.num_users = num_users
+        self.num_items = num_items
+        self.device = device if device else torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.model.to(self.device)
+        
+        self.optimizer = optim.Adam(
+            self.model.parameters(),
+            lr=learning_rate,
+            weight_decay=weight_decay
+        )
+        
+        self.criterion = nn.CrossEntropyLoss()
+        self.early_stopping = EarlyStopping(
+            patience=patience, 
+            mode=early_stopping_mode
+        )
+        self.metrics_tracker = HypergraphMetricsTracker()
+        self.collect_attention = collect_attention
+        self.k_for_hit_rate = k_for_hit_rate
+        
+        self.attention_history = []
+
+    def train_epoch(
+        self,
+        user_features: torch.Tensor,
+        click_history: torch.Tensor,
+        hyperedges: list,
+        hyperedge_sizes: torch.Tensor,
+        user_node_offset: int,
+        item_node_offset: int,
+        labels: torch.Tensor,
+        train_mask: torch.Tensor,
+        sparse_user_mask: Optional[torch.Tensor] = None
+    ) -> Tuple[float, float, float, float]:
+        self.model.train()
+        self.optimizer.zero_grad()
+        
+        user_features = user_features.to(self.device)
+        click_history = click_history.to(self.device)
+        hyperedge_sizes = hyperedge_sizes.to(self.device)
+        labels = labels.to(self.device)
+        train_mask = train_mask.to(self.device)
+        
+        logits, attention_info = self.model(
+            user_features,
+            click_history,
+            hyperedges,
+            hyperedge_sizes,
+            user_node_offset,
+            item_node_offset,
+            return_attention=self.collect_attention
+        )
+        
+        if attention_info is not None:
+            self.attention_history.append(attention_info)
+        
+        loss = self.criterion(logits[train_mask], labels[train_mask])
+        loss.backward()
+        self.optimizer.step()
+        
+        train_preds = logits[train_mask].argmax(dim=1)
+        train_labels = labels[train_mask].cpu().numpy()
+        train_preds_np = train_preds.cpu().numpy()
+        
+        train_acc = accuracy_score(train_labels, train_preds_np)
+        train_f1 = f1_score(train_labels, train_preds_np, average='weighted')
+        
+        hit_rate = compute_hit_rate_at_k(
+            logits[train_mask], labels[train_mask], k=self.k_for_hit_rate
+        )
+        
+        sparse_hit_rate = None
+        if sparse_user_mask is not None:
+            sparse_user_mask = sparse_user_mask.to(self.device)
+            sparse_train_mask = train_mask & sparse_user_mask
+            if sparse_train_mask.sum() > 0:
+                sparse_hit_rate = compute_hit_rate_at_k(
+                    logits[sparse_train_mask], labels[sparse_train_mask], k=self.k_for_hit_rate
+                )
+        
+        return loss.item(), train_acc, train_f1, hit_rate
+
+    def validate(
+        self,
+        user_features: torch.Tensor,
+        click_history: torch.Tensor,
+        hyperedges: list,
+        hyperedge_sizes: torch.Tensor,
+        user_node_offset: int,
+        item_node_offset: int,
+        labels: torch.Tensor,
+        val_mask: torch.Tensor,
+        sparse_user_mask: Optional[torch.Tensor] = None
+    ) -> Tuple[float, float, float, float, Optional[float]]:
+        self.model.eval()
+        
+        with torch.no_grad():
+            user_features = user_features.to(self.device)
+            click_history = click_history.to(self.device)
+            hyperedge_sizes = hyperedge_sizes.to(self.device)
+            labels = labels.to(self.device)
+            val_mask = val_mask.to(self.device)
+            
+            logits, _ = self.model(
+                user_features,
+                click_history,
+                hyperedges,
+                hyperedge_sizes,
+                user_node_offset,
+                item_node_offset,
+                return_attention=False
+            )
+            
+            val_loss = self.criterion(logits[val_mask], labels[val_mask]).item()
+            
+            val_preds = logits[val_mask].argmax(dim=1)
+            val_labels = labels[val_mask].cpu().numpy()
+            val_preds_np = val_preds.cpu().numpy()
+            
+            val_acc = accuracy_score(val_labels, val_preds_np)
+            val_f1 = f1_score(val_labels, val_preds_np, average='weighted')
+            
+            hit_rate = compute_hit_rate_at_k(
+                logits[val_mask], labels[val_mask], k=self.k_for_hit_rate
+            )
+            
+            sparse_hit_rate = None
+            if sparse_user_mask is not None:
+                sparse_user_mask = sparse_user_mask.to(self.device)
+                sparse_val_mask = val_mask & sparse_user_mask
+                if sparse_val_mask.sum() > 0:
+                    sparse_hit_rate = compute_hit_rate_at_k(
+                        logits[sparse_val_mask], labels[sparse_val_mask], k=self.k_for_hit_rate
+                    )
+        
+        return val_loss, val_acc, val_f1, hit_rate, sparse_hit_rate
+
+    def test(
+        self,
+        user_features: torch.Tensor,
+        click_history: torch.Tensor,
+        hyperedges: list,
+        hyperedge_sizes: torch.Tensor,
+        user_node_offset: int,
+        item_node_offset: int,
+        labels: torch.Tensor,
+        test_mask: torch.Tensor,
+        sparse_user_mask: Optional[torch.Tensor] = None,
+        dense_user_mask: Optional[torch.Tensor] = None,
+        return_attention: bool = True
+    ) -> Tuple[float, float, float, float, float, Optional[float], Optional[float], Optional[Dict]]:
+        self.model.eval()
+        
+        with torch.no_grad():
+            user_features = user_features.to(self.device)
+            click_history = click_history.to(self.device)
+            hyperedge_sizes = hyperedge_sizes.to(self.device)
+            labels = labels.to(self.device)
+            test_mask = test_mask.to(self.device)
+            
+            logits, attention_info = self.model(
+                user_features,
+                click_history,
+                hyperedges,
+                hyperedge_sizes,
+                user_node_offset,
+                item_node_offset,
+                return_attention=return_attention
+            )
+            
+            test_preds = logits[test_mask].argmax(dim=1)
+            test_labels = labels[test_mask].cpu().numpy()
+            test_preds_np = test_preds.cpu().numpy()
+            
+            test_acc = accuracy_score(test_labels, test_preds_np)
+            test_f1 = f1_score(test_labels, test_preds_np, average='weighted')
+            test_precision = precision_score(test_labels, test_preds_np, average='weighted', zero_division=0)
+            test_recall = recall_score(test_labels, test_preds_np, average='weighted', zero_division=0)
+            
+            hit_rate = compute_hit_rate_at_k(
+                logits[test_mask], labels[test_mask], k=self.k_for_hit_rate
+            )
+            
+            sparse_hit_rate = None
+            dense_hit_rate = None
+            
+            if sparse_user_mask is not None:
+                sparse_user_mask = sparse_user_mask.to(self.device)
+                sparse_test_mask = test_mask & sparse_user_mask
+                if sparse_test_mask.sum() > 0:
+                    sparse_hit_rate = compute_hit_rate_at_k(
+                        logits[sparse_test_mask], labels[sparse_test_mask], k=self.k_for_hit_rate
+                    )
+            
+            if dense_user_mask is not None:
+                dense_user_mask = dense_user_mask.to(self.device)
+                dense_test_mask = test_mask & dense_user_mask
+                if dense_test_mask.sum() > 0:
+                    dense_hit_rate = compute_hit_rate_at_k(
+                        logits[dense_test_mask], labels[dense_test_mask], k=self.k_for_hit_rate
+                    )
+        
+        return test_acc, test_f1, test_precision, test_recall, hit_rate, sparse_hit_rate, dense_hit_rate, attention_info
+
+    def train(
+        self,
+        user_features: torch.Tensor,
+        click_history: torch.Tensor,
+        hyperedges: list,
+        hyperedge_sizes: torch.Tensor,
+        user_node_offset: int,
+        item_node_offset: int,
+        labels: torch.Tensor,
+        train_mask: torch.Tensor,
+        val_mask: torch.Tensor,
+        test_mask: torch.Tensor,
+        sparse_user_mask: Optional[torch.Tensor] = None,
+        dense_user_mask: Optional[torch.Tensor] = None,
+        epochs: int = 100,
+        verbose: bool = True
+    ) -> Dict:
+        if verbose:
+            print(f"\nStarting Hypergraph Network training on {self.device}...")
+            print(f"Model: {self.model}")
+            print(f"K for HitRate: {self.k_for_hit_rate}")
+        
+        best_val_hit_rate = 0.0
+        best_model_state = None
+        
+        for epoch in range(epochs):
+            start_time = time.time()
+            
+            train_loss, train_acc, train_f1, train_hit_rate = self.train_epoch(
+                user_features, click_history, hyperedges, hyperedge_sizes,
+                user_node_offset, item_node_offset, labels, train_mask,
+                sparse_user_mask
+            )
+            
+            val_loss, val_acc, val_f1, val_hit_rate, sparse_val_hit_rate = self.validate(
+                user_features, click_history, hyperedges, hyperedge_sizes,
+                user_node_offset, item_node_offset, labels, val_mask,
+                sparse_user_mask
+            )
+            
+            epoch_time = time.time() - start_time
+            
+            self.metrics_tracker.update_epoch(
+                train_loss=train_loss,
+                train_acc=train_acc,
+                train_f1=train_f1,
+                val_loss=val_loss,
+                val_acc=val_acc,
+                val_f1=val_f1,
+                epoch_time=epoch_time
+            )
+            
+            self.metrics_tracker.update_hit_rate(val_hit_rate, sparse_val_hit_rate)
+            
+            if val_hit_rate > best_val_hit_rate:
+                best_val_hit_rate = val_hit_rate
+                best_model_state = {k: v.cpu().clone() for k, v in self.model.state_dict().items()}
+            
+            if verbose and (epoch + 1) % 10 == 0:
+                sparse_str = f", Sparse HR@10: {sparse_val_hit_rate:.4f}" if sparse_val_hit_rate is not None else ""
+                print(f"Epoch [{epoch+1}/{epochs}] - "
+                      f"Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f}, "
+                      f"Val HitRate@{self.k_for_hit_rate}: {val_hit_rate:.4f}{sparse_str}, "
+                      f"Time: {epoch_time:.2f}s")
+            
+            if self.early_stopping(val_hit_rate):
+                if verbose:
+                    print(f"\nEarly stopping at epoch {epoch+1}")
+                break
+        
+        if best_model_state is not None:
+            self.model.load_state_dict(best_model_state)
+        
+        results = self.test(
+            user_features, click_history, hyperedges, hyperedge_sizes,
+            user_node_offset, item_node_offset, labels, test_mask,
+            sparse_user_mask, dense_user_mask,
+            return_attention=self.collect_attention
+        )
+        
+        test_acc, test_f1, test_precision, test_recall, test_hit_rate, sparse_hit_rate, dense_hit_rate, attention_info = results
+        
+        self.metrics_tracker.update_test(test_acc, test_f1, test_precision, test_recall)
+        
+        summary = self.metrics_tracker.get_summary()
+        summary['test_hit_rate@10'] = test_hit_rate
+        summary['sparse_test_hit_rate@10'] = sparse_hit_rate if sparse_hit_rate is not None else 0.0
+        summary['dense_test_hit_rate@10'] = dense_hit_rate if dense_hit_rate is not None else 0.0
+        
+        if verbose:
+            print(f"\nTest Results:")
+            print(f"  Accuracy:    {test_acc:.4f}")
+            print(f"  F1 Score:    {test_f1:.4f}")
+            print(f"  HitRate@{self.k_for_hit_rate}: {test_hit_rate:.4f}")
+            if sparse_hit_rate is not None:
+                print(f"  Sparse HitRate@{self.k_for_hit_rate}: {sparse_hit_rate:.4f}")
+            if dense_hit_rate is not None:
+                print(f"  Dense HitRate@{self.k_for_hit_rate}: {dense_hit_rate:.4f}")
+        
+        return summary
+
+    def get_attention_history(self) -> list:
+        return self.attention_history
+
+    def get_metrics_history(self) -> Dict:
+        return self.metrics_tracker.get_full_history()
+
+
+class HypergraphVsGCNComparator:
+    def __init__(
+        self,
+        num_users: int,
+        num_items: int,
+        k_for_hit_rate: int = 10
+    ):
+        self.num_users = num_users
+        self.num_items = num_items
+        self.k_for_hit_rate = k_for_hit_rate
+        self.results = {}
+
+    def run_comparison(
+        self,
+        hypergraph_config: Dict,
+        gcn_config: Optional[Dict] = None,
+        epochs: int = 100,
+        learning_rate: float = 0.01,
+        weight_decay: float = 5e-4,
+        device: Optional[torch.device] = None,
+        verbose: bool = True
+    ) -> Dict:
+        from src.models.hypergraph_model import TemporalHypergraphNet
+        from src.models.gcn_model import GCNBehaviorPredictor
+        
+        user_features = hypergraph_config['user_features']
+        click_history = hypergraph_config['click_history']
+        hyperedges = hypergraph_config['hyperedges']
+        hyperedge_sizes = hypergraph_config['hyperedge_sizes']
+        labels = hypergraph_config['labels']
+        train_mask = hypergraph_config['train_mask']
+        val_mask = hypergraph_config['val_mask']
+        test_mask = hypergraph_config['test_mask']
+        user_node_offset = hypergraph_config.get('user_node_offset', 0)
+        item_node_offset = hypergraph_config.get('item_node_offset', self.num_users)
+        sparse_user_mask = hypergraph_config.get('sparse_user_mask')
+        dense_user_mask = hypergraph_config.get('dense_user_mask')
+        
+        if verbose:
+            print(f"\n{'='*60}")
+            print(f"Training Temporal Hypergraph Network")
+            print(f"{'='*60}")
+        
+        hypergraph_model = TemporalHypergraphNet(
+            num_users=self.num_users,
+            num_items=self.num_items,
+            user_feature_dim=hypergraph_config['user_feature_dim'],
+            item_feature_dim=hypergraph_config['item_feature_dim'],
+            hidden_dims=hypergraph_config.get('hidden_dims', [256, 128, 64]),
+            num_attention_heads=hypergraph_config.get('num_attention_heads', 4),
+            hypergraph_attention_dim=hypergraph_config.get('hypergraph_attention_dim', 64),
+            dropout=hypergraph_config.get('dropout', 0.5),
+            use_co_attention=hypergraph_config.get('use_co_attention', True)
+        )
+        
+        hypergraph_trainer = HypergraphTrainer(
+            model=hypergraph_model,
+            num_users=self.num_users,
+            num_items=self.num_items,
+            device=device,
+            learning_rate=learning_rate,
+            weight_decay=weight_decay,
+            k_for_hit_rate=self.k_for_hit_rate
+        )
+        
+        hypergraph_summary = hypergraph_trainer.train(
+            user_features=user_features,
+            click_history=click_history,
+            hyperedges=hyperedges,
+            hyperedge_sizes=hyperedge_sizes,
+            user_node_offset=user_node_offset,
+            item_node_offset=item_node_offset,
+            labels=labels,
+            train_mask=train_mask,
+            val_mask=val_mask,
+            test_mask=test_mask,
+            sparse_user_mask=sparse_user_mask,
+            dense_user_mask=dense_user_mask,
+            epochs=epochs,
+            verbose=verbose
+        )
+        
+        self.results['hypergraph'] = {
+            'summary': hypergraph_summary,
+            'history': hypergraph_trainer.get_metrics_history(),
+            'model': hypergraph_model,
+            'attention_history': hypergraph_trainer.get_attention_history()
+        }
+        
+        if gcn_config is not None and gcn_config.get('run_gcn_comparison', False):
+            if verbose:
+                print(f"\n{'='*60}")
+                print(f"Training GCN Baseline for Comparison")
+                print(f"{'='*60}")
+            
+            from src.utils.trainer import GCNTrainer
+            from torch_geometric.data import Data
+            
+            gcn_data = Data(
+                x=hypergraph_config['gcn_x'],
+                edge_index=hypergraph_config['gcn_edge_index'],
+                y=labels
+            )
+            
+            gcn_model = GCNBehaviorPredictor(
+                in_channels=hypergraph_config['gcn_in_channels'],
+                hidden_channels=gcn_config.get('gcn_hidden_dims', [128, 64]),
+                out_channels=self.num_items,
+                dropout=gcn_config.get('dropout', 0.5),
+                normalization=gcn_config.get('gcn_normalization', 'symmetric')
+            )
+            
+            gcn_trainer = GCNTrainer(
+                model=gcn_model,
+                device=device,
+                learning_rate=learning_rate,
+                weight_decay=weight_decay
+            )
+            
+            gcn_summary = gcn_trainer.train(
+                data=gcn_data,
+                train_mask=train_mask,
+                val_mask=val_mask,
+                test_mask=test_mask,
+                epochs=epochs,
+                verbose=verbose
+            )
+            
+            self.results['gcn'] = {
+                'summary': gcn_summary,
+                'history': gcn_trainer.get_metrics_history(),
+                'model': gcn_model
+            }
+        
+        return self.results
+
+    def get_comparison_summary(self) -> Dict:
+        summary = {}
+        
+        for model_type, result in self.results.items():
+            s = result['summary']
+            summary[model_type] = {
+                'test_acc': s.get('test_acc', 0.0),
+                'test_f1': s.get('test_f1', 0.0),
+                'hit_rate@10': s.get('test_hit_rate@10', 0.0),
+                'sparse_hit_rate@10': s.get('sparse_test_hit_rate@10', 0.0),
+                'dense_hit_rate@10': s.get('dense_test_hit_rate@10', 0.0),
+                'best_val_hit_rate@10': s.get('best_val_acc', 0.0) if model_type == 'gcn' else s.get('avg_hit_rate@10', 0.0),
+                'avg_epoch_time': s.get('avg_epoch_time', 0.0),
+                'total_epochs': s.get('total_epochs', 0)
+            }
+        
+        return summary
