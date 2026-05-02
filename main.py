@@ -12,13 +12,27 @@ from src.utils.trainer import (
     NormalizationComparator, 
     TemporalNormalizationComparator,
     HypergraphTrainer,
-    HypergraphVsGCNComparator
+    HypergraphVsGCNComparator,
+    DualMetricEarlyStopping
 )
 from src.models.hypergraph_layers import TemporalHypergraphBuilder, SparseUserGenerator
 from src.models.hypergraph_model import (
     TemporalHypergraphNet, 
     ContributionHeatmapGenerator,
     compute_hit_rate_at_k
+)
+from src.models.causal_gcn import (
+    CausalGCNBehaviorPredictor,
+    CausalGraphConstructor,
+    InstrumentalVariableSelector,
+    BackdoorAdjustment
+)
+from src.models.meta_learning import (
+    MAML,
+    PrototypicalNetwork,
+    MetaTaskDataset,
+    ColdStartScenarioGenerator,
+    MetaLearningTrainer
 )
 
 
@@ -240,6 +254,103 @@ def parse_args():
         action='store_true',
         default=True,
         help='Print verbose output'
+    )
+    
+    parser.add_argument(
+        '--use_causal_gcn',
+        action='store_true',
+        default=False,
+        help='Use Causal GCN with instrumental variable method for debiasing (default: False)'
+    )
+    parser.add_argument(
+        '--causal_threshold',
+        type=float,
+        default=0.1,
+        help='Threshold for causal effect scoring (default: 0.1)'
+    )
+    parser.add_argument(
+        '--no_backdoor_adjustment',
+        action='store_true',
+        default=False,
+        help='Disable backdoor adjustment in causal GCN (default: False)'
+    )
+    parser.add_argument(
+        '--use_meta_learning',
+        action='store_true',
+        default=False,
+        help='Use MAML-style meta-learning for cold-start users (default: False)'
+    )
+    parser.add_argument(
+        '--inner_lr',
+        type=float,
+        default=0.01,
+        help='Inner loop learning rate for MAML (default: 0.01)'
+    )
+    parser.add_argument(
+        '--meta_lr',
+        type=float,
+        default=0.001,
+        help='Outer loop meta learning rate (default: 0.001)'
+    )
+    parser.add_argument(
+        '--meta_epochs',
+        type=int,
+        default=50,
+        help='Number of meta-training epochs (default: 50)'
+    )
+    parser.add_argument(
+        '--num_inner_steps',
+        type=int,
+        default=1,
+        help='Number of inner loop update steps (default: 1)'
+    )
+    parser.add_argument(
+        '--num_support_shots',
+        type=int,
+        default=1,
+        help='Number of support shots for few-shot learning (default: 1)'
+    )
+    parser.add_argument(
+        '--num_query_shots',
+        type=int,
+        default=5,
+        help='Number of query shots for evaluation (default: 5)'
+    )
+    parser.add_argument(
+        '--num_cold_start_users',
+        type=int,
+        default=50,
+        help='Number of cold-start users to evaluate (default: 50)'
+    )
+    parser.add_argument(
+        '--min_clicks_cold_start',
+        type=int,
+        default=3,
+        help='Minimum clicks for cold-start user identification (default: 3)'
+    )
+    parser.add_argument(
+        '--long_tail_ratio',
+        type=float,
+        default=0.2,
+        help='Ratio of long-tail items (default: 0.2)'
+    )
+    parser.add_argument(
+        '--first_order_maml',
+        action='store_true',
+        default=False,
+        help='Use first-order approximation for MAML (default: False)'
+    )
+    parser.add_argument(
+        '--run_causal_gcn_comparison',
+        action='store_true',
+        default=False,
+        help='Compare Causal GCN with baseline models (default: False)'
+    )
+    parser.add_argument(
+        '--run_meta_learning_comparison',
+        action='store_true',
+        default=False,
+        help='Compare meta-learning with standard training (default: False)'
     )
     
     return parser.parse_args()
@@ -823,6 +934,496 @@ def run_hypergraph_experiment(args, device, timestamp):
     return results
 
 
+def run_causal_gcn_experiment(args, device, timestamp):
+    print("\n" + "="*70)
+    print("CAUSAL GCN EXPERIMENT WITH INSTRUMENTAL VARIABLE DEBIASING")
+    print("="*70)
+    
+    use_backdoor_adjustment = not args.no_backdoor_adjustment
+    
+    print(f"\nConfiguration:")
+    print(f"  Device:              {device}")
+    print(f"  Num Users:           {args.num_users}")
+    print(f"  Num Items:           {args.num_items}")
+    print(f"  Time Steps:          {args.num_time_steps}")
+    print(f"  Random Seed:         {args.seed}")
+    print(f"  Causal Threshold:    {args.causal_threshold}")
+    print(f"  Backdoor Adjustment: {use_backdoor_adjustment}")
+    print(f"  K for HitRate:       {args.k_for_hitrate}")
+    
+    print(f"\n{'='*70}")
+    print(f"UNIFIED DATA GENERATION (Seed: {args.seed})")
+    print(f"{'='*70}")
+    
+    print("\nGenerating social network data...")
+    generator = SocialNetworkDataGenerator(
+        num_users=args.num_users,
+        num_items=args.num_items,
+        avg_degree=args.avg_degree,
+        num_time_steps=args.num_time_steps,
+        random_seed=args.seed
+    )
+    dataset = generator.generate_dataset()
+    
+    print(f"  - Generated graph with {dataset['num_users']} users")
+    print(f"  - Total click sequences: {len(dataset['click_sequences'])}")
+    
+    print("\nGenerating unified train/val/test split...")
+    train_indices, val_indices, test_indices = DataPreprocessor.split_users(
+        args.num_users, 
+        random_state=args.seed
+    )
+    train_mask, val_mask, test_mask = DataPreprocessor.create_masks(
+        args.num_users, train_indices, val_indices, test_indices
+    )
+    
+    print(f"  - Train users: {train_mask.sum().item()}")
+    print(f"  - Val users:   {val_mask.sum().item()}")
+    print(f"  - Test users:  {test_mask.sum().item()}")
+    
+    target_time_step = round(args.num_time_steps - 2)
+    user_features = torch.FloatTensor(dataset['user_features'])
+    click_history = torch.FloatTensor(dataset['click_sequences'][target_time_step])
+    labels = torch.LongTensor(dataset['next_clicks'][target_time_step])
+    
+    social_edge_index = torch.LongTensor(dataset['edge_index'])
+    
+    print(f"\nBuilding Causal GCN Model...")
+    causal_gcn = CausalGCNBehaviorPredictor(
+        num_users=args.num_users,
+        num_items=args.num_items,
+        user_feature_dim=5,
+        item_feature_dim=64,
+        hidden_dims=[256, 128, 64],
+        causal_threshold=args.causal_threshold,
+        dropout=args.dropout,
+        use_backdoor_adjustment=use_backdoor_adjustment
+    ).to(device)
+    
+    optimizer = torch.optim.Adam(
+        causal_gcn.parameters(),
+        lr=args.learning_rate,
+        weight_decay=args.weight_decay
+    )
+    
+    loss_fn = nn.CrossEntropyLoss()
+    
+    early_stopping = DualMetricEarlyStopping(
+        patience=15,
+        min_delta_acc=args.min_delta_acc,
+        min_delta_loss=args.min_delta_loss
+    )
+    
+    training_history = {
+        'train_loss': [], 'val_loss': [],
+        'train_acc': [], 'val_acc': [],
+        'hit_rate@10': [], 'num_causal_edges': []
+    }
+    
+    print(f"\nTraining Causal GCN...")
+    best_val_acc = 0.0
+    best_model_state = None
+    
+    user_features = user_features.to(device)
+    click_history = click_history.to(device)
+    labels = labels.to(device)
+    social_edge_index = social_edge_index.to(device)
+    train_mask = train_mask.to(device)
+    val_mask = val_mask.to(device)
+    test_mask = test_mask.to(device)
+    
+    for epoch in range(args.epochs):
+        causal_gcn.train()
+        optimizer.zero_grad()
+        
+        logits, causal_info = causal_gcn(
+            user_features=user_features,
+            click_history=click_history,
+            social_edge_index=social_edge_index,
+            rebuild_graph=True,
+            return_causal_info=True
+        )
+        
+        train_loss = loss_fn(logits[train_mask], labels[train_mask])
+        train_loss.backward()
+        optimizer.step()
+        
+        with torch.no_grad():
+            causal_gcn.eval()
+            
+            train_preds = logits[train_mask].argmax(dim=-1)
+            train_acc = (train_preds == labels[train_mask]).float().mean().item()
+            
+            val_logits, _ = causal_gcn(
+                user_features=user_features,
+                click_history=click_history,
+                social_edge_index=social_edge_index,
+                rebuild_graph=False
+            )
+            val_loss = loss_fn(val_logits[val_mask], labels[val_mask]).item()
+            val_preds = val_logits[val_mask].argmax(dim=-1)
+            val_acc = (val_preds == labels[val_mask]).float().mean().item()
+            
+            _, top_k_indices = val_logits.topk(args.k_for_hitrate)
+            hit_count = 0
+            for i, user_idx in enumerate(torch.where(val_mask)[0]):
+                if labels[user_idx] in top_k_indices[i]:
+                    hit_count += 1
+            hit_rate = hit_count / val_mask.sum().item() if val_mask.sum() > 0 else 0.0
+            
+            if causal_info is not None and 'graph' in causal_info:
+                graph = causal_info['graph']
+                num_edges = graph['num_item_edges_kept'] + graph['num_user_edges_kept']
+                training_history['num_causal_edges'].append(num_edges)
+        
+        training_history['train_loss'].append(train_loss.item())
+        training_history['val_loss'].append(val_loss)
+        training_history['train_acc'].append(train_acc)
+        training_history['val_acc'].append(val_acc)
+        training_history['hit_rate@10'].append(hit_rate)
+        
+        if val_acc > best_val_acc:
+            best_val_acc = val_acc
+            best_model_state = {k: v.cpu().clone() for k, v in causal_gcn.state_dict().items()}
+        
+        should_stop = early_stopping(val_acc=val_acc, val_loss=val_loss)
+        
+        if args.verbose and (epoch + 1) % 10 == 0:
+            print(f"Epoch [{epoch+1}/{args.epochs}] - "
+                  f"Train Loss: {train_loss.item():.4f}, "
+                  f"Val Loss: {val_loss:.4f}, "
+                  f"Val Acc: {val_acc:.4f}, "
+                  f"HR@{args.k_for_hitrate}: {hit_rate:.4f}")
+        
+        if should_stop:
+            print(f"\nEarly stopping triggered at epoch {epoch + 1}")
+            break
+    
+    if best_model_state is not None:
+        causal_gcn.load_state_dict({k: v.to(device) for k, v in best_model_state.items()})
+    
+    print(f"\nEvaluating on test set...")
+    with torch.no_grad():
+        causal_gcn.eval()
+        test_logits, test_causal_info = causal_gcn(
+            user_features=user_features,
+            click_history=click_history,
+            social_edge_index=social_edge_index,
+            rebuild_graph=False,
+            return_causal_info=True
+        )
+        
+        test_preds = test_logits[test_mask].argmax(dim=-1)
+        test_acc = (test_preds == labels[test_mask]).float().mean().item()
+        
+        _, top_k_indices = test_logits[test_mask].topk(args.k_for_hitrate)
+        hit_count = 0
+        test_user_indices = torch.where(test_mask)[0]
+        for i, user_idx in enumerate(test_user_indices):
+            if labels[user_idx] in top_k_indices[i]:
+                hit_count += 1
+        test_hit_rate = hit_count / len(test_user_indices) if len(test_user_indices) > 0 else 0.0
+        
+        causal_graph_info = {}
+        if test_causal_info is not None and 'graph' in test_causal_info:
+            graph = test_causal_info['graph']
+            causal_graph_info = {
+                'num_user_edges_kept': graph['num_user_edges_kept'],
+                'num_item_edges_kept': graph['num_item_edges_kept'],
+                'causal_threshold': args.causal_threshold
+            }
+    
+    results = {
+        'causal_gcn': {
+            'summary': {
+                'test_acc': test_acc,
+                'test_hit_rate@10': test_hit_rate,
+                'best_val_acc': best_val_acc,
+                'total_epochs': epoch + 1,
+                **causal_graph_info
+            },
+            'history': training_history
+        }
+    }
+    
+    print(f"\n{'='*70}")
+    print("CAUSAL GCN RESULTS")
+    print("="*70)
+    print(f"\n{'Metric':<30} {'Value':<20}")
+    print("-"*50)
+    print(f"{'Test Accuracy':<30} {test_acc:<20.4f}")
+    print(f"{'Test HitRate@10':<30} {test_hit_rate:<20.4f}")
+    print(f"{'Best Val Accuracy':<30} {best_val_acc:<20.4f}")
+    print(f"{'Total Epochs':<30} {epoch + 1:<20}")
+    
+    if causal_graph_info:
+        print(f"\nCausal Graph Info:")
+        print(f"  - User edges kept:    {causal_graph_info['num_user_edges_kept']}")
+        print(f"  - Item edges kept:    {causal_graph_info['num_item_edges_kept']}")
+        print(f"  - Causal threshold:   {args.causal_threshold}")
+    
+    print(f"\nSaving causal GCN results...")
+    summary_file = save_hypergraph_results(results, args.output_dir, timestamp)
+    print(f"  - Saved results to: {summary_file}")
+    
+    print("\n" + "="*70)
+    print("CAUSAL GCN EXPERIMENT COMPLETED")
+    print("="*70)
+    
+    return results, causal_gcn
+
+
+def run_meta_learning_experiment(args, device, timestamp):
+    print("\n" + "="*70)
+    print("META-LEARNING EXPERIMENT (MAML FOR COLD-START)")
+    print("="*70)
+    
+    print(f"\nConfiguration:")
+    print(f"  Device:              {device}")
+    print(f"  Num Users:           {args.num_users}")
+    print(f"  Num Items:           {args.num_items}")
+    print(f"  Random Seed:         {args.seed}")
+    print(f"  Inner LR:            {args.inner_lr}")
+    print(f"  Meta LR:             {args.meta_lr}")
+    print(f"  Meta Epochs:         {args.meta_epochs}")
+    print(f"  Inner Steps:         {args.num_inner_steps}")
+    print(f"  Support Shots:       {args.num_support_shots}")
+    print(f"  Query Shots:         {args.num_query_shots}")
+    print(f"  Cold Start Users:    {args.num_cold_start_users}")
+    print(f"  First Order MAML:    {args.first_order_maml}")
+    print(f"  K for HitRate:       {args.k_for_hitrate}")
+    
+    print(f"\n{'='*70}")
+    print(f"UNIFIED DATA GENERATION (Seed: {args.seed})")
+    print(f"{'='*70}")
+    
+    print("\nGenerating social network data...")
+    generator = SocialNetworkDataGenerator(
+        num_users=args.num_users,
+        num_items=args.num_items,
+        avg_degree=args.avg_degree,
+        num_time_steps=args.num_time_steps,
+        random_seed=args.seed
+    )
+    dataset = generator.generate_dataset()
+    
+    print(f"  - Generated graph with {dataset['num_users']} users")
+    
+    print("\nGenerating unified train/val/test split...")
+    train_indices, val_indices, test_indices = DataPreprocessor.split_users(
+        args.num_users, 
+        random_state=args.seed
+    )
+    
+    print(f"  - Train users: {len(train_indices)}")
+    print(f"  - Val users:   {len(val_indices)}")
+    print(f"  - Test users:  {len(test_indices)}")
+    
+    user_features = torch.FloatTensor(dataset['user_features']).to(device)
+    social_edge_index = torch.LongTensor(dataset['edge_index']).to(device)
+    
+    print(f"\nGenerating cold-start and long-tail user scenarios...")
+    scenario_gen = ColdStartScenarioGenerator(
+        num_users=args.num_users,
+        num_items=args.num_items,
+        num_time_steps=args.num_time_steps,
+        random_seed=args.seed
+    )
+    
+    cold_start_users, cold_start_info = scenario_gen.generate_cold_start_users(
+        click_sequences=dataset['click_sequences'],
+        num_cold_start_users=args.num_cold_start_users,
+        min_clicks_for_cold_start=args.min_clicks_cold_start
+    )
+    
+    long_tail_users, long_tail_info = scenario_gen.generate_long_tail_users(
+        click_sequences=dataset['click_sequences'],
+        next_clicks=dataset['next_clicks'],
+        long_tail_ratio=args.long_tail_ratio
+    )
+    
+    print(f"\nCold-Start User Info:")
+    print(f"  - Cold-start users: {cold_start_info['num_cold_start']}")
+    print(f"  - Warm users:       {cold_start_info['num_warm']}")
+    print(f"  - Min clicks threshold: {args.min_clicks_cold_start}")
+    
+    print(f"\nLong-Tail User Info:")
+    print(f"  - Long-tail users:  {long_tail_info['num_long_tail']}")
+    print(f"  - Head users:       {long_tail_info['num_head']}")
+    print(f"  - Long-tail ratio:  {args.long_tail_ratio}")
+    
+    print(f"\nBuilding base model for MAML...")
+    base_model = CausalGCNBehaviorPredictor(
+        num_users=args.num_users,
+        num_items=args.num_items,
+        user_feature_dim=5,
+        item_feature_dim=64,
+        hidden_dims=[256, 128, 64],
+        causal_threshold=args.causal_threshold,
+        dropout=args.dropout,
+        use_backdoor_adjustment=not args.no_backdoor_adjustment
+    ).to(device)
+    
+    print(f"\nInitializing MAML framework...")
+    maml = MAML(
+        model=base_model,
+        inner_lr=args.inner_lr,
+        meta_lr=args.meta_lr,
+        first_order=args.first_order_maml,
+        device=device
+    )
+    
+    meta_trainer = MetaLearningTrainer(
+        maml_model=maml,
+        num_users=args.num_users,
+        num_items=args.num_items,
+        device=device,
+        k_for_hitrate=args.k_for_hitrate
+    )
+    
+    warm_users = cold_start_info['warm_users']
+    
+    if len(warm_users) > 0:
+        print(f"\nPreparing meta-training tasks from warm users...")
+        meta_task_dataset = MetaTaskDataset(
+            user_features=user_features,
+            click_sequences=dataset['click_sequences'],
+            next_clicks=dataset['next_clicks'],
+            user_indices=warm_users,
+            num_support=args.num_support_shots,
+            num_query=args.num_query_shots,
+            min_clicks_per_user=args.min_clicks_cold_start + 1
+        )
+        
+        meta_dataloader = DataLoader(
+            meta_task_dataset,
+            batch_size=4,
+            shuffle=True,
+            collate_fn=lambda x: x
+        )
+        
+        print(f"\nStarting meta-training for {args.meta_epochs} epochs...")
+        meta_training_history = []
+        
+        for meta_epoch in range(args.meta_epochs):
+            epoch_stats = meta_trainer.train_epoch(
+                task_dataloader=meta_dataloader,
+                user_features=user_features,
+                social_edge_index=social_edge_index,
+                num_inner_steps=args.num_inner_steps,
+                verbose=args.verbose
+            )
+            meta_training_history.append(epoch_stats)
+            
+            if (meta_epoch + 1) % 10 == 0:
+                print(f"\nMeta Epoch [{meta_epoch+1}/{args.meta_epochs}] - "
+                      f"Meta Loss: {epoch_stats['meta_loss']:.4f}, "
+                      f"Query Acc: {epoch_stats['query_acc']:.4f}")
+    
+    print(f"\n{'='*70}")
+    print("EVALUATING META-LEARNING ON COLD-START USERS")
+    print("="*70)
+    
+    cold_start_results = {}
+    for num_shots in [1, 3, 5]:
+        if num_shots > args.num_support_shots:
+            continue
+        
+        print(f"\nEvaluating {num_shots}-shot learning...")
+        results = meta_trainer.evaluate_cold_start(
+            cold_start_users=cold_start_users,
+            user_features=user_features,
+            click_sequences=dataset['click_sequences'],
+            next_clicks=dataset['next_clicks'],
+            social_edge_index=social_edge_index,
+            num_finetune_shots=num_shots,
+            num_finetune_steps=args.num_inner_steps * 5,
+            verbose=True
+        )
+        cold_start_results[f'{num_shots}_shot'] = results
+    
+    if args.run_meta_learning_comparison:
+        print(f"\n{'='*70}")
+        print("COMPARING META-LEARNING WITH BASELINE")
+        print("="*70)
+        
+        baseline_model = CausalGCNBehaviorPredictor(
+            num_users=args.num_users,
+            num_items=args.num_items,
+            user_feature_dim=5,
+            item_feature_dim=64,
+            hidden_dims=[256, 128, 64],
+            causal_threshold=args.causal_threshold,
+            dropout=args.dropout,
+            use_backdoor_adjustment=not args.no_backdoor_adjustment
+        ).to(device)
+        
+        comparison_results = meta_trainer.compare_with_baseline(
+            baseline_model=baseline_model,
+            cold_start_users=cold_start_users,
+            user_features=user_features,
+            click_sequences=dataset['click_sequences'],
+            next_clicks=dataset['next_clicks'],
+            social_edge_index=social_edge_index,
+            verbose=True
+        )
+    
+    print(f"\n{'='*70}")
+    print("META-LEARNING RESULTS SUMMARY")
+    print("="*70)
+    
+    print(f"\n{'Setting':<15} {'HitRate@10':<15} {'Accuracy':<15} {'Users':<10}")
+    print("-"*55)
+    
+    for shot_name, results in cold_start_results.items():
+        print(f"{shot_name:<15} {results['hitrate@10']:<15.4f} "
+              f"{results['accuracy']:<15.4f} {results['num_users_evaluated']:<10}")
+    
+    if args.run_meta_learning_comparison:
+        print(f"\n{'='*70}")
+        print("BASELINE VS META-LEARNING COMPARISON")
+        print("="*70)
+        print(f"  Baseline HitRate@10:   {comparison_results['baseline_hitrate@10']:.4f}")
+        print(f"  Meta-Learning HR@10:   {comparison_results['maml_hitrate@10']:.4f}")
+        print(f"  Improvement:           {comparison_results['improvement']:.4f}")
+    
+    results_dict = {
+        'meta_learning': {
+            'summary': {
+                'cold_start_results': cold_start_results,
+                'cold_start_info': cold_start_info,
+                'long_tail_info': {
+                    'num_long_tail': long_tail_info['num_long_tail'],
+                    'num_head': long_tail_info['num_head'],
+                    'long_tail_ratio': args.long_tail_ratio
+                },
+                'meta_config': {
+                    'inner_lr': args.inner_lr,
+                    'meta_lr': args.meta_lr,
+                    'meta_epochs': args.meta_epochs,
+                    'num_inner_steps': args.num_inner_steps,
+                    'num_support_shots': args.num_support_shots,
+                    'first_order_maml': args.first_order_maml
+                }
+            },
+            'history': meta_trainer.training_history if hasattr(meta_trainer, 'training_history') else []
+        }
+    }
+    
+    if args.run_meta_learning_comparison:
+        results_dict['meta_learning']['summary']['comparison'] = comparison_results
+    
+    print(f"\nSaving meta-learning results...")
+    summary_file = save_hypergraph_results(results_dict, args.output_dir, timestamp)
+    print(f"  - Saved results to: {summary_file}")
+    
+    print("\n" + "="*70)
+    print("META-LEARNING EXPERIMENT COMPLETED")
+    print("="*70)
+    
+    return results_dict, maml
+
+
 def main():
     args = parse_args()
     set_seed(args.seed)
@@ -830,6 +1431,12 @@ def main():
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     
     device = torch.device('cuda' if torch.cuda.is_available() and not args.no_cuda else 'cpu')
+    
+    if args.use_causal_gcn:
+        return run_causal_gcn_experiment(args, device, timestamp)
+    
+    if args.use_meta_learning:
+        return run_meta_learning_experiment(args, device, timestamp)
     
     if args.use_hypergraph:
         return run_hypergraph_experiment(args, device, timestamp)
