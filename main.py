@@ -25,14 +25,17 @@ from src.models.causal_gcn import (
     CausalGCNBehaviorPredictor,
     CausalGraphConstructor,
     InstrumentalVariableSelector,
-    BackdoorAdjustment
+    BackdoorAdjustment,
+    ProxyConfounderGenerator,
+    SensitivityAnalyzer
 )
 from src.models.meta_learning import (
     MAML,
     PrototypicalNetwork,
     MetaTaskDataset,
     ColdStartScenarioGenerator,
-    MetaLearningTrainer
+    MetaLearningTrainer,
+    SocialNeighborAugmenter
 )
 
 
@@ -351,6 +354,106 @@ def parse_args():
         action='store_true',
         default=False,
         help='Compare meta-learning with standard training (default: False)'
+    )
+    
+    parser.add_argument(
+        '--use_social_neighbor_augmentation',
+        action='store_true',
+        default=True,
+        help='Use social neighbor click behavior as additional support set (default: True)'
+    )
+    parser.add_argument(
+        '--no_social_neighbor_augmentation',
+        action='store_true',
+        default=False,
+        help='Disable social neighbor augmentation (default: False)'
+    )
+    parser.add_argument(
+        '--max_neighbor_contributions',
+        type=int,
+        default=5,
+        help='Maximum number of neighbors to contribute to support set (default: 5)'
+    )
+    parser.add_argument(
+        '--neighbor_weight',
+        type=float,
+        default=0.5,
+        help='Weight for neighbor contributions in support set (default: 0.5)'
+    )
+    
+    parser.add_argument(
+        '--run_iv_tests',
+        action='store_true',
+        default=False,
+        help='Run instrumental variable F-statistic and overidentification tests (default: False)'
+    )
+    parser.add_argument(
+        '--f_threshold',
+        type=float,
+        default=10.0,
+        help='F-statistic threshold for weak instrument detection (default: 10.0)'
+    )
+    parser.add_argument(
+        '--filter_weak_instruments',
+        action='store_true',
+        default=False,
+        help='Filter out weak instruments based on F-statistic (default: False)'
+    )
+    parser.add_argument(
+        '--num_instruments_for_test',
+        type=int,
+        default=3,
+        help='Number of instruments to use for overidentification test (default: 3)'
+    )
+    parser.add_argument(
+        '--per_user_iv_test',
+        action='store_true',
+        default=True,
+        help='Run instrumental variable tests per user (default: True)'
+    )
+    
+    parser.add_argument(
+        '--run_sensitivity_analysis',
+        action='store_true',
+        default=False,
+        help='Run sensitivity analysis with proxy confounders (default: False)'
+    )
+    parser.add_argument(
+        '--num_time_periods',
+        type=int,
+        default=10,
+        help='Number of time periods for time proxy confounder (default: 10)'
+    )
+    parser.add_argument(
+        '--num_device_types',
+        type=int,
+        default=5,
+        help='Number of device types for device proxy confounder (default: 5)'
+    )
+    parser.add_argument(
+        '--num_location_types',
+        type=int,
+        default=10,
+        help='Number of location types for location proxy confounder (default: 10)'
+    )
+    parser.add_argument(
+        '--proxy_embedding_dim',
+        type=int,
+        default=32,
+        help='Embedding dimension for proxy confounders (default: 32)'
+    )
+    parser.add_argument(
+        '--num_sensitivity_runs',
+        type=int,
+        default=5,
+        help='Number of runs for sensitivity analysis (default: 5)'
+    )
+    parser.add_argument(
+        '--confounder_strengths',
+        type=float,
+        nargs='+',
+        default=[0.0, 0.1, 0.2, 0.3, 0.5],
+        help='Confounder strengths to test in sensitivity analysis (default: 0.0 0.1 0.2 0.3 0.5)'
     )
     
     return parser.parse_args()

@@ -6,6 +6,94 @@ from typing import Optional, Tuple, List, Dict, Any, Callable
 import numpy as np
 import copy
 from collections import defaultdict
+import scipy.stats as stats
+from scipy import linalg
+
+
+class SocialNeighborAugmenter:
+    def __init__(
+        self,
+        social_edge_index: torch.Tensor,
+        num_users: int,
+        neighbor_weight: float = 0.5
+    ):
+        self.social_edge_index = social_edge_index
+        self.num_users = num_users
+        self.neighbor_weight = neighbor_weight
+        
+        self.neighbor_dict = self._build_neighbor_dict()
+
+    def _build_neighbor_dict(self) -> Dict[int, List[int]]:
+        neighbor_dict = defaultdict(list)
+        
+        if self.social_edge_index is not None and self.social_edge_index.numel() > 0:
+            row, col = self.social_edge_index.cpu().numpy()
+            
+            for u, v in zip(row, col):
+                neighbor_dict[u].append(v)
+        
+        return neighbor_dict
+
+    def get_neighbors(self, user_id: int, max_neighbors: int = 10) -> List[int]:
+        neighbors = self.neighbor_dict.get(user_id, [])
+        if len(neighbors) > max_neighbors:
+            return np.random.choice(neighbors, max_neighbors, replace=False).tolist()
+        return neighbors
+
+    def augment_support_set_with_neighbors(
+        self,
+        user_id: int,
+        click_sequences: list,
+        next_clicks: list,
+        base_support_data: List[Tuple],
+        max_neighbor_contributions: int = 5
+    ) -> List[Tuple]:
+        augmented_support = list(base_support_data)
+        
+        neighbors = self.get_neighbors(user_id, max_neighbors=max_neighbor_contributions)
+        
+        for neighbor_id in neighbors:
+            neighbor_interactions = []
+            
+            for t in range(len(click_sequences)):
+                neighbor_clicks = click_sequences[t][neighbor_id]
+                if (neighbor_clicks > 0).any():
+                    if t < len(next_clicks):
+                        neighbor_next = next_clicks[t][neighbor_id]
+                    else:
+                        neighbor_next = -1
+                    neighbor_interactions.append((neighbor_clicks, neighbor_next, t, neighbor_id))
+            
+            if len(neighbor_interactions) > 0:
+                np.random.shuffle(neighbor_interactions)
+                num_to_add = min(2, len(neighbor_interactions))
+                for item in neighbor_interactions[:num_to_add]:
+                    augmented_support.append(item)
+        
+        return augmented_support
+
+    def get_neighbor_click_aggregate(
+        self,
+        user_id: int,
+        click_sequences: list,
+        time_step: int
+    ) -> Optional[torch.Tensor]:
+        neighbors = self.get_neighbors(user_id)
+        
+        if len(neighbors) == 0 or time_step >= len(click_sequences):
+            return None
+        
+        neighbor_clicks_list = []
+        for neighbor_id in neighbors:
+            neighbor_clicks = click_sequences[time_step][neighbor_id]
+            neighbor_clicks_list.append(neighbor_clicks)
+        
+        if len(neighbor_clicks_list) > 0:
+            stacked_clicks = torch.stack(neighbor_clicks_list)
+            aggregated_clicks = stacked_clicks.mean(dim=0)
+            return aggregated_clicks
+        
+        return None
 
 
 class MetaTaskDataset(Dataset):
@@ -17,7 +105,10 @@ class MetaTaskDataset(Dataset):
         user_indices: List[int],
         num_support: int = 5,
         num_query: int = 10,
-        min_clicks_per_user: int = 1
+        min_clicks_per_user: int = 1,
+        social_edge_index: Optional[torch.Tensor] = None,
+        use_social_neighbor_augmentation: bool = True,
+        max_neighbor_contributions: int = 5
     ):
         self.user_features = user_features
         self.click_sequences = click_sequences
@@ -26,6 +117,18 @@ class MetaTaskDataset(Dataset):
         self.num_support = num_support
         self.num_query = num_query
         self.min_clicks_per_user = min_clicks_per_user
+        self.social_edge_index = social_edge_index
+        self.use_social_neighbor_augmentation = use_social_neighbor_augmentation
+        self.max_neighbor_contributions = max_neighbor_contributions
+        
+        self.social_augmenter = None
+        if use_social_neighbor_augmentation and social_edge_index is not None:
+            num_users = user_features.size(0) if user_features is not None else 0
+            self.social_augmenter = SocialNeighborAugmenter(
+                social_edge_index=social_edge_index,
+                num_users=num_users,
+                neighbor_weight=0.5
+            )
         
         self._validate_users()
 
@@ -57,14 +160,25 @@ class MetaTaskDataset(Dataset):
         support_time_steps = time_steps[:self.num_support]
         query_time_steps = time_steps[self.num_support:self.num_support + self.num_query]
         
-        support_data = []
+        base_support_data = []
         for t in support_time_steps:
             click_hist = self.click_sequences[t][user_id]
             if t < len(self.next_clicks):
                 next_click = self.next_clicks[t][user_id]
             else:
                 next_click = -1
-            support_data.append((click_hist, next_click, t))
+            base_support_data.append((click_hist, next_click, t, user_id))
+        
+        if self.use_social_neighbor_augmentation and self.social_augmenter is not None:
+            support_data = self.social_augmenter.augment_support_set_with_neighbors(
+                user_id=user_id,
+                click_sequences=self.click_sequences,
+                next_clicks=self.next_clicks,
+                base_support_data=base_support_data,
+                max_neighbor_contributions=self.max_neighbor_contributions
+            )
+        else:
+            support_data = base_support_data
         
         query_data = []
         for t in query_time_steps:
@@ -73,13 +187,24 @@ class MetaTaskDataset(Dataset):
                 next_click = self.next_clicks[t][user_id]
             else:
                 next_click = -1
-            query_data.append((click_hist, next_click, t))
+            query_data.append((click_hist, next_click, t, user_id))
+        
+        neighbor_info = None
+        if self.social_augmenter is not None:
+            neighbors = self.social_augmenter.get_neighbors(user_id)
+            neighbor_info = {
+                'neighbor_ids': neighbors,
+                'num_neighbors': len(neighbors)
+            }
         
         return {
             'user_id': user_id,
             'user_features': user_feat,
             'support_data': support_data,
-            'query_data': query_data
+            'query_data': query_data,
+            'base_support_size': len(base_support_data),
+            'augmented_support_size': len(support_data),
+            'neighbor_info': neighbor_info
         }
 
 
